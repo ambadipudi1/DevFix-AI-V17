@@ -16,7 +16,8 @@ import {
 import { geminiService } from '../services/geminiService';
 import { storageService } from '../services/storage';
 import { mcpClient } from '../services/mcpClient';
-import { AlertCircle, Server } from 'lucide-react';
+import { useAuthSession } from '../services/authClient';
+import { AlertCircle, Server, RotateCw } from 'lucide-react';
 
 interface DebugPageProps {
   initialSession?: DebugSession | null;
@@ -32,6 +33,7 @@ const DEFAULT_TIMELINE: AgentStep[] = [
 ];
 
 export const DebugPage: React.FC<DebugPageProps> = ({ initialSession, onSessionSaved }) => {
+  const { user, isAuthenticated } = useAuthSession();
   const [language, setLanguage] = useState<SupportedLanguage>(
     initialSession?.language || 'Python'
   );
@@ -54,25 +56,82 @@ export const DebugPage: React.FC<DebugPageProps> = ({ initialSession, onSessionS
   const [mcpActivity, setMcpActivity] = useState<MCPActivityEvent[]>(() =>
     mcpClient.getActivityLog()
   );
+  const [mcpStatus, setMcpStatus] = useState<'Connected' | 'Disconnected' | 'Checking'>('Checking');
+  const [mcpToolsCount, setMcpToolsCount] = useState<number>(0);
+  const [geminiConfigured, setGeminiConfigured] = useState<boolean | null>(null);
+  const [hostExecutionEnabled, setHostExecutionEnabled] = useState<boolean>(false);
+
   const [isAnalyzing, setIsAnalyzing] = useState(false);
   const [activeStep, setActiveStep] = useState<string>('');
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  const [lastTestExecOpt, setLastTestExecOpt] = useState<boolean>(true);
   const [followUpMessages, setFollowUpMessages] = useState<FollowUpMessage[]>([]);
   const abortControllerRef = useRef<AbortController | null>(null);
+  const runIdRef = useRef<number>(0);
+  const prevUserIdRef = useRef<string | null>(user?.id ?? null);
 
   useEffect(() => {
-    mcpClient.fetchActivityLog().then((logs) => {
-      if (logs && logs.length > 0) setMcpActivity(logs);
-    });
+    let active = true;
+
+    const checkBackendCapabilities = async () => {
+      try {
+        const [mcpInfo, depsRes] = await Promise.all([
+          mcpClient.listTools().catch(() => ({
+            status: 'Disconnected' as const,
+            tools: [],
+            serverVersion: '1.0.0-mcp',
+          })),
+          fetch('/api/health/dependencies').then((r) => (r.ok ? r.json() : null)).catch(() => null),
+        ]);
+        if (!active) return;
+
+        const toolsCount = mcpInfo.tools.length;
+        if (depsRes) {
+          setMcpToolsCount(depsRes.toolsCount || toolsCount || 0);
+          setMcpStatus(
+            depsRes.dependencies?.mcp === 'healthy' || mcpInfo.status === 'Connected'
+              ? 'Connected'
+              : 'Disconnected'
+          );
+          setGeminiConfigured(Boolean(depsRes.capabilities?.geminiConfigured ?? depsRes.modelRouter?.geminiConfigured));
+          setHostExecutionEnabled(Boolean(depsRes.capabilities?.hostExecutionEnabled));
+        } else if (mcpInfo.status === 'Connected') {
+          setMcpToolsCount(toolsCount);
+          setMcpStatus('Connected');
+        } else {
+          setMcpStatus('Disconnected');
+        }
+      } catch {
+        if (active) setMcpStatus('Disconnected');
+      }
+    };
+
+    void checkBackendCapabilities();
 
     const unsubscribe = mcpClient.subscribeToActivity(() => {
       setMcpActivity([...mcpClient.getActivityLog()]);
     });
     return () => {
+      active = false;
       unsubscribe();
       abortControllerRef.current?.abort();
     };
   }, []);
+
+  useEffect(() => {
+    const currentId = isAuthenticated && user ? user.id : null;
+    if (prevUserIdRef.current !== currentId) {
+      abortControllerRef.current?.abort();
+      setIsAnalyzing(false);
+      setActiveStep('');
+      setResult(null);
+      setFollowUpMessages([]);
+      setMcpActivity([]);
+      setTimeline(DEFAULT_TIMELINE);
+      setErrorMessage(null);
+      prevUserIdRef.current = currentId;
+    }
+  }, [isAuthenticated, user?.id]);
 
   useEffect(() => {
     if (initialSession) {
@@ -93,8 +152,26 @@ export const DebugPage: React.FC<DebugPageProps> = ({ initialSession, onSessionS
     }
   }, [initialSession]);
 
-  const handleClear = () => {
+  const handleCancel = () => {
+    runIdRef.current += 1;
     abortControllerRef.current?.abort();
+    abortControllerRef.current = null;
+    setIsAnalyzing(false);
+    setActiveStep('');
+    setTimeline((prev) =>
+      prev.map((step) =>
+        step.status === 'Working'
+          ? { ...step, status: 'Failed', summary: 'Cancelled by user' }
+          : step
+      )
+    );
+    setErrorMessage('Debugging run cancelled by user.');
+  };
+
+  const handleClear = () => {
+    runIdRef.current += 1;
+    abortControllerRef.current?.abort();
+    setIsAnalyzing(false);
     setCode('');
     setDescription('');
     setResult(null);
@@ -126,14 +203,17 @@ export const DebugPage: React.FC<DebugPageProps> = ({ initialSession, onSessionS
   };
 
   const handleDebugAndTest = async (testExecution = true) => {
+    if (isAnalyzing) return;
     if (!code.trim()) {
       setErrorMessage('Please provide code to analyze before launching the multi-agent pipeline.');
       return;
     }
 
+    setLastTestExecOpt(testExecution);
     abortControllerRef.current?.abort();
     const controller = new AbortController();
     abortControllerRef.current = controller;
+    const currentRunId = ++runIdRef.current;
 
     setErrorMessage(null);
     setIsAnalyzing(true);
@@ -149,16 +229,24 @@ export const DebugPage: React.FC<DebugPageProps> = ({ initialSession, onSessionS
           testExecution,
         },
         (updatedTimeline) => {
-          setTimeline(updatedTimeline);
+          if (runIdRef.current === currentRunId) {
+            setTimeline(updatedTimeline);
+          }
         },
         (step) => {
-          setActiveStep(step);
+          if (runIdRef.current === currentRunId) {
+            setActiveStep(step);
+          }
         },
         (updatedActivity) => {
-          setMcpActivity(updatedActivity);
+          if (runIdRef.current === currentRunId) {
+            setMcpActivity(updatedActivity);
+          }
         },
         controller.signal
       );
+
+      if (runIdRef.current !== currentRunId) return;
 
       setResult(debugResult);
       if (debugResult.agentTimeline) {
@@ -170,7 +258,7 @@ export const DebugPage: React.FC<DebugPageProps> = ({ initialSession, onSessionS
       setFollowUpMessages([]);
 
       const newSession: MultiAgentDebugSession = {
-        id: crypto.randomUUID(),
+        id: (debugResult as any).sessionId || crypto.randomUUID(),
         timestamp: new Date().toISOString(),
         language,
         originalCode: code,
@@ -215,37 +303,56 @@ export const DebugPage: React.FC<DebugPageProps> = ({ initialSession, onSessionS
         mcpToolsUsed: debugResult.mcpToolsUsed || [],
       };
 
-      storageService.saveSession(newSession as any);
+      storageService.saveSession(newSession as any, user?.id ?? null);
       onSessionSaved();
     } catch (err: any) {
-      if (err?.name === 'AbortError') return;
+      if (err?.name === 'AbortError' || runIdRef.current !== currentRunId) return;
       console.error('Multi-agent pipeline error:', err);
       setErrorMessage(err?.message || 'Failed to complete multi-agent debugging.');
     } finally {
-      setIsAnalyzing(false);
-      setActiveStep('');
+      if (runIdRef.current === currentRunId) {
+        setIsAnalyzing(false);
+        setActiveStep('');
+      }
     }
   };
 
   return (
-    <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-6">
+    <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-6 overflow-x-hidden">
       <div className="mb-6 flex flex-wrap items-center justify-between gap-3 bg-[#111726]/80 border border-slate-800/80 rounded-xl px-4 py-3 text-xs font-mono text-slate-300">
-        <div className="flex items-center gap-2">
-          <Server className="w-4 h-4 text-emerald-400" />
+        <div className="flex items-center gap-2 flex-wrap">
+          <Server className={`w-4 h-4 ${mcpStatus === 'Connected' ? 'text-emerald-400' : mcpStatus === 'Checking' ? 'text-slate-400' : 'text-rose-400'}`} />
           <span className="font-semibold text-slate-200">Multi-Agent + MCP Workspace</span>
           <span className="text-slate-500">•</span>
-          <span className="text-emerald-300">
-            Static analysis offline-ready • Policy-gated MCP execution
+          <span className={geminiConfigured ? 'text-cyan-300' : 'text-emerald-300'}>
+            {geminiConfigured === null
+              ? 'Checking analyzer engine...'
+              : geminiConfigured
+              ? 'Gemini AI Configured + Static Analyzer'
+              : 'Static Analyzer Active (Offline / No Gemini Key)'}
+          </span>
+          <span className="text-slate-500">•</span>
+          <span className={hostExecutionEnabled ? 'text-amber-300' : 'text-slate-400'}>
+            {hostExecutionEnabled ? 'Host Execution Enabled' : 'Host Execution Disabled (Read-Only)'}
           </span>
         </div>
         <div className="text-slate-400 text-[11px] flex items-center gap-1.5">
-          <span className="w-2 h-2 rounded-full bg-emerald-400"></span>
-          MCP Tools Ready • 5-Stage Pipeline
+          <span
+            className={`w-2 h-2 rounded-full ${
+              mcpStatus === 'Connected'
+                ? 'bg-emerald-400'
+                : mcpStatus === 'Checking'
+                ? 'bg-slate-400'
+                : 'bg-rose-400'
+            }`}
+          ></span>
+          MCP: {mcpStatus}
+          {mcpToolsCount > 0 ? ` (${mcpToolsCount} tools)` : ''} • 5-Stage Pipeline
         </div>
       </div>
 
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-8 items-start">
-        <div className="lg:col-span-6 flex flex-col gap-4">
+        <div className="lg:col-span-6 flex flex-col gap-4 min-w-0">
           <CodeEditor
             language={language}
             setLanguage={setLanguage}
@@ -254,20 +361,33 @@ export const DebugPage: React.FC<DebugPageProps> = ({ initialSession, onSessionS
             description={description}
             setDescription={setDescription}
             onDebugAndTest={handleDebugAndTest}
+            onCancel={handleCancel}
             onClear={handleClear}
             isAnalyzing={isAnalyzing}
             activeStep={activeStep}
           />
 
           {errorMessage && (
-            <div className="p-4 rounded-xl bg-rose-950/50 border border-rose-800/60 text-rose-300 text-sm flex items-start gap-3 font-sans">
-              <AlertCircle className="w-5 h-5 shrink-0 text-rose-400 mt-0.5" />
-              <div>
-                <p className="font-semibold font-mono text-xs uppercase tracking-wider mb-1">
-                  Pipeline Error
-                </p>
-                <p>{errorMessage}</p>
+            <div className="p-4 rounded-xl bg-rose-950/50 border border-rose-800/60 text-rose-300 text-sm flex items-start justify-between gap-3 font-sans">
+              <div className="flex items-start gap-3 min-w-0">
+                <AlertCircle className="w-5 h-5 shrink-0 text-rose-400 mt-0.5" />
+                <div className="min-w-0">
+                  <p className="font-semibold font-mono text-xs uppercase tracking-wider mb-1">
+                    Pipeline Status
+                  </p>
+                  <p className="break-words">{errorMessage}</p>
+                </div>
               </div>
+              {code.trim() && !isAnalyzing && (
+                <button
+                  type="button"
+                  onClick={() => void handleDebugAndTest(lastTestExecOpt)}
+                  className="shrink-0 flex items-center gap-1 px-3 py-1.5 rounded-lg bg-rose-900/70 hover:bg-rose-800 text-white text-xs font-mono"
+                >
+                  <RotateCw className="w-3 h-3" />
+                  Retry
+                </button>
+              )}
             </div>
           )}
 
@@ -282,12 +402,14 @@ export const DebugPage: React.FC<DebugPageProps> = ({ initialSession, onSessionS
 
           <MCPServerPanel
             activityLog={mcpActivity}
-            serverStatus="Connected"
+            serverStatus={mcpStatus}
+            totalToolsCount={mcpToolsCount}
+            hostExecutionEnabled={hostExecutionEnabled}
             onFileSelect={handleFileSelect}
           />
         </div>
 
-        <div className="lg:col-span-6 flex flex-col">
+        <div className="lg:col-span-6 flex flex-col min-w-0">
           {result ? (
             <>
               <DebugResultView result={result} onApplyCode={handleApplyCode} />
@@ -309,12 +431,12 @@ export const DebugPage: React.FC<DebugPageProps> = ({ initialSession, onSessionS
                 Awaiting Analysis Dispatch
               </h3>
               <p className="text-sm text-slate-400 max-w-md font-sans leading-relaxed mb-6">
-                Click <span className="text-emerald-300 font-mono">Run 5-Agent Debugger</span>.
+                Click <span className="text-emerald-300 font-mono">Run Multi-Agent Debugger</span>.
                 The Manager coordinates Analyzer, Fixer, Tester, and Reviewer stages with
                 honest verification reporting and zero required cloud keys.
               </p>
 
-              <div className="grid grid-cols-2 gap-3 text-left w-full max-w-sm">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-left w-full max-w-sm">
                 <div className="bg-[#0b0f17] border border-slate-800/80 p-3 rounded-xl">
                   <span className="text-[11px] font-mono text-emerald-400 font-semibold block mb-0.5">
                     Static + Optional Gemini

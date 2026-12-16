@@ -48,7 +48,8 @@ export async function runFixerAgent(
   analysis: AnalysisResult,
   previousTest?: TestResult,
   previousReview?: ReviewResult,
-  toolsUsed?: Set<string>
+  toolsUsed?: Set<string>,
+  trace?: { requestId?: string; userId?: string }
 ): Promise<FixResult> {
   let docContext = '';
   if (analysis.problems.length > 0 || analysis.errorTypes.length > 0) {
@@ -59,7 +60,8 @@ export async function runFixerAgent(
           query: `${language} ${topIssue}`,
           technology: language,
         },
-        'Fixer'
+        'Fixer',
+        trace
       );
       toolsUsed?.add('search_documentation');
       if (searchRes.results.length > 0) {

@@ -23,6 +23,7 @@ interface CodeEditorProps {
   description: string;
   setDescription: (desc: string) => void;
   onDebugAndTest: (testExecution: boolean) => void;
+  onCancel?: () => void;
   onClear: () => void;
   isAnalyzing: boolean;
   activeStep: string;
@@ -48,6 +49,7 @@ export const CodeEditor: React.FC<CodeEditorProps> = ({
   description,
   setDescription,
   onDebugAndTest,
+  onCancel,
   onClear,
   isAnalyzing,
   activeStep,
@@ -90,7 +92,7 @@ export const CodeEditor: React.FC<CodeEditorProps> = ({
   };
 
   return (
-    <div className="flex flex-col gap-4">
+    <div className="flex flex-col gap-4 min-w-0">
       {/* Top Bar: Language Selector & Technology Presets */}
       <div className="bg-[#111726] border border-slate-800 rounded-xl p-3.5 shadow-lg flex flex-col gap-3">
         <div className="flex flex-wrap items-center justify-between gap-3">
@@ -154,7 +156,7 @@ export const CodeEditor: React.FC<CodeEditorProps> = ({
 
         {/* Technology Preset Filter Bar */}
         <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-slate-800/80">
-          <div className="flex items-center gap-1">
+          <div className="flex items-center gap-1 flex-wrap">
             <span className="text-xs text-slate-400 font-mono flex items-center gap-1 mr-1">
               <Zap className="w-3 h-3 text-amber-400" />
               Filter Tech:
@@ -196,19 +198,19 @@ export const CodeEditor: React.FC<CodeEditorProps> = ({
       {/* Code Editor Window */}
       <div className="bg-[#0b0f17] border border-slate-800 rounded-xl overflow-hidden shadow-2xl flex flex-col focus-within:border-cyan-500/50 transition-colors">
         {/* Editor Title Bar */}
-        <div className="bg-[#121929] px-4 py-2.5 border-b border-slate-800/90 flex items-center justify-between">
-          <div className="flex items-center gap-2">
+        <div className="bg-[#121929] px-4 py-2.5 border-b border-slate-800/90 flex items-center justify-between gap-2">
+          <div className="flex items-center gap-2 min-w-0">
             <div className="flex items-center gap-1.5">
               <span className="w-2.5 h-2.5 rounded-full bg-rose-500/70 inline-block"></span>
               <span className="w-2.5 h-2.5 rounded-full bg-amber-500/70 inline-block"></span>
               <span className="w-2.5 h-2.5 rounded-full bg-emerald-500/70 inline-block"></span>
             </div>
-            <span className="text-xs text-slate-400 font-mono ml-2 flex items-center gap-1">
-              <Code2 className="w-3.5 h-3.5 text-cyan-400" />
+            <span className="text-xs text-slate-400 font-mono ml-2 flex items-center gap-1 truncate">
+              <Code2 className="w-3.5 h-3.5 text-cyan-400 shrink-0" />
               source.{language.toLowerCase() === 'c++' ? 'cpp' : language.toLowerCase()}
             </span>
           </div>
-          <div className="text-xs text-slate-400 font-mono">
+          <div className="text-xs text-slate-400 font-mono shrink-0">
             {lineCount} {lineCount === 1 ? 'line' : 'lines'} • {code.length} chars
           </div>
         </div>
@@ -229,7 +231,7 @@ export const CodeEditor: React.FC<CodeEditorProps> = ({
             disabled={isAnalyzing}
             placeholder={`// Paste your ${language} source code here for multi-agent autonomous diagnosis...`}
             spellCheck={false}
-            className="flex-1 bg-transparent text-slate-100 p-3 outline-none resize-none font-mono text-sm leading-6 selection:bg-cyan-500/20 whitespace-pre"
+            className="flex-1 min-w-0 bg-transparent text-slate-100 p-3 outline-none resize-none font-mono text-sm leading-6 selection:bg-cyan-500/20 whitespace-pre"
           />
         </div>
 
@@ -267,7 +269,17 @@ export const CodeEditor: React.FC<CodeEditorProps> = ({
           <span>Clear All</span>
         </button>
 
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
+          {isAnalyzing && onCancel && (
+            <button
+              type="button"
+              onClick={onCancel}
+              className="flex items-center gap-1.5 px-3 py-2 text-xs font-mono font-semibold rounded-lg bg-rose-950/80 hover:bg-rose-900 text-rose-200 border border-rose-700/60 transition-colors"
+            >
+              <span>Cancel Run</span>
+            </button>
+          )}
+
           {isExecutableLanguage && (
             <button
               type="button"

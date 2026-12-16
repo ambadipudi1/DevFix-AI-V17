@@ -22,7 +22,9 @@ import { mcpClient } from '../services/mcpClient';
 
 interface MCPServerPanelProps {
   activityLog: MCPActivityEvent[];
-  serverStatus?: 'Connected' | 'Disconnected';
+  serverStatus?: 'Connected' | 'Disconnected' | 'Checking';
+  totalToolsCount?: number;
+  hostExecutionEnabled?: boolean;
   onFileSelect?: (filePath: string) => void;
 }
 
@@ -63,7 +65,9 @@ const MCP_TOOLS = [
 
 export const MCPServerPanel: React.FC<MCPServerPanelProps> = ({
   activityLog,
-  serverStatus = 'Connected',
+  serverStatus = 'Checking',
+  totalToolsCount,
+  hostExecutionEnabled = false,
   onFileSelect,
 }) => {
   const [activeTab, setActiveTab] = useState<'tools' | 'activity' | 'tester'>('tools');
@@ -98,26 +102,46 @@ export const MCPServerPanel: React.FC<MCPServerPanelProps> = ({
     }
   };
 
+  const registeredCount = typeof totalToolsCount === 'number' && totalToolsCount > 0 ? totalToolsCount : MCP_TOOLS.length;
+  const isConnected = serverStatus === 'Connected';
+  const isChecking = serverStatus === 'Checking';
+
   return (
-    <div className="bg-[#111726] border border-slate-800 rounded-2xl shadow-xl overflow-hidden">
+    <div className="bg-[#111726] border border-slate-800 rounded-2xl shadow-xl overflow-hidden min-w-0">
       {/* Header with Server Status */}
       <div className="p-4 bg-[#131b2e] border-b border-slate-800 flex flex-wrap items-center justify-between gap-3">
-        <div className="flex items-center gap-3">
-          <div className="w-8 h-8 rounded-lg bg-emerald-500/20 border border-emerald-500/40 flex items-center justify-center text-emerald-400">
+        <div className="flex items-center gap-3 min-w-0">
+          <div className="w-8 h-8 rounded-lg bg-emerald-500/20 border border-emerald-500/40 flex items-center justify-center text-emerald-400 shrink-0">
             <Server className="w-4 h-4" />
           </div>
-          <div>
-            <div className="flex items-center gap-2">
+          <div className="min-w-0">
+            <div className="flex items-center gap-2 flex-wrap">
               <h3 className="text-sm font-semibold font-mono uppercase tracking-wider text-slate-100">
                 DevFix MCP Server
               </h3>
-              <span className="text-[10px] font-mono px-2 py-0.5 rounded bg-emerald-950/90 text-emerald-300 border border-emerald-600/50 flex items-center gap-1">
-                <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse"></span>
+              <span
+                className={`text-[10px] font-mono px-2 py-0.5 rounded border flex items-center gap-1 ${
+                  isConnected
+                    ? 'bg-emerald-950/90 text-emerald-300 border-emerald-600/50'
+                    : isChecking
+                    ? 'bg-slate-800 text-slate-300 border-slate-700'
+                    : 'bg-rose-950/90 text-rose-300 border-rose-700/60'
+                }`}
+              >
+                <span
+                  className={`w-1.5 h-1.5 rounded-full ${
+                    isConnected
+                      ? 'bg-emerald-400'
+                      : isChecking
+                      ? 'bg-slate-400'
+                      : 'bg-rose-400'
+                  }`}
+                ></span>
                 Status: {serverStatus}
               </span>
             </div>
             <p className="text-xs text-slate-400 font-mono">
-              Model Context Protocol • 4 Developer Tools Registered
+              Model Context Protocol • {registeredCount} Tools Registered on Server
             </p>
           </div>
         </div>
@@ -179,22 +203,32 @@ export const MCPServerPanel: React.FC<MCPServerPanelProps> = ({
                 >
                   <div>
                     <div className="flex items-center justify-between gap-2 mb-2">
-                      <div className="flex items-center gap-2">
-                        <div className={`p-1.5 rounded-lg border ${tool.color}`}>
+                      <div className="flex items-center gap-2 min-w-0">
+                        <div className={`p-1.5 rounded-lg border shrink-0 ${tool.color}`}>
                           <Icon className="w-3.5 h-3.5" />
                         </div>
-                        <span className="font-mono font-bold text-xs text-slate-200">
+                        <span className="font-mono font-bold text-xs text-slate-200 truncate">
                           {tool.name}
                         </span>
                       </div>
                       <span
-                        className={`text-[10px] font-mono font-semibold px-2 py-0.5 rounded border ${
+                        className={`text-[10px] font-mono font-semibold px-2 py-0.5 rounded border shrink-0 ${
                           tool.name === 'run_code'
-                            ? 'bg-amber-950/70 text-amber-300 border-amber-700/60'
-                            : 'bg-emerald-950 text-emerald-400 border-emerald-800/60'
+                            ? hostExecutionEnabled
+                              ? 'bg-amber-950/70 text-amber-300 border-amber-700/60'
+                              : 'bg-slate-800 text-slate-300 border-slate-700'
+                            : isConnected
+                            ? 'bg-emerald-950 text-emerald-400 border-emerald-800/60'
+                            : 'bg-slate-800 text-slate-400 border-slate-700'
                         }`}
                       >
-                        {tool.name === 'run_code' ? 'Policy Gated' : '✓ Connected'}
+                        {tool.name === 'run_code'
+                          ? hostExecutionEnabled
+                            ? 'Policy Enabled'
+                            : 'Disabled (Safe)'
+                          : isConnected
+                          ? 'Available'
+                          : serverStatus}
                       </span>
                     </div>
                     <p className="text-xs text-slate-400 font-sans leading-relaxed mb-3">
@@ -224,10 +258,10 @@ export const MCPServerPanel: React.FC<MCPServerPanelProps> = ({
             })}
           </div>
 
-          <div className="p-3 rounded-xl bg-black/40 border border-slate-800 text-[11px] font-mono text-slate-400 flex items-center justify-between">
+          <div className="p-3 rounded-xl bg-black/40 border border-slate-800 text-[11px] font-mono text-slate-400 flex flex-wrap items-center justify-between gap-2">
             <span className="flex items-center gap-1.5 text-slate-300">
-              <Shield className="w-3.5 h-3.5 text-emerald-400" />
-              Security: Path protection enforced • Secret scrubbing active • 5s execution timeout
+              <Shield className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+              Security: Path protection enforced • Tool calls require sign-in • 5s execution timeout
             </span>
             <span className="text-slate-500 hidden sm:inline">MCP Spec v1.0.0</span>
           </div>

@@ -39,14 +39,26 @@ Your workflow is:
 Do not perform every specialized task yourself.
 Delegate work to the appropriate specialist.`;
 
+function throwIfAborted(signal?: AbortSignal) {
+  if (signal?.aborted) {
+    const err = new Error('Debugging workflow cancelled by client.');
+    err.name = 'AbortError';
+    throw err;
+  }
+}
+
 export async function runManagerAgent(
   ai: GoogleGenAI,
   language: string,
   code: string,
   description: string | undefined,
   testExecution: boolean = true,
-  onProgress?: (event: ManagerProgressEvent) => void
+  onProgress?: (event: ManagerProgressEvent) => void,
+  requestId: string = `mgr_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+  userId?: string,
+  signal?: AbortSignal
 ): Promise<DebuggingResult> {
+  throwIfAborted(signal);
   const startTime = Date.now();
   const initialTimestamp = new Date().toLocaleTimeString([], {
     hour: '2-digit',
@@ -54,6 +66,7 @@ export async function runManagerAgent(
     second: '2-digit',
   });
   const toolsUsed = new Set<string>();
+  const trace = { requestId, userId, signal };
 
   const timeline: AgentStep[] = [
     { id: '1', agent: 'Manager', status: 'Working', timestamp: initialTimestamp, summary: 'Orchestrating workflow' },
@@ -84,18 +97,20 @@ export async function runManagerAgent(
       onProgress?.({
         step: { ...item },
         timeline: [...timeline],
-        mcpActivity: mcpClient.getActivityLog(),
+        mcpActivity: mcpClient.getActivityLog({ requestId }),
       });
     }
   };
 
   // Step 1: Analyzer
+  throwIfAborted(signal);
   updateAgent('Manager', 'Working', 'Dispatched code to Analyzer Agent');
   updateAgent('Analyzer', 'Working', 'Analyzing syntax, types, logic, and edge cases');
 
   let analysis: AnalysisResult;
   try {
-    analysis = await runAnalyzerAgent(ai, language, code, description, false, toolsUsed);
+    analysis = await runAnalyzerAgent(ai, language, code, description, false, toolsUsed, trace);
+    throwIfAborted(signal);
     const problemCount = analysis.problems.length;
     updateAgent(
       'Analyzer',
@@ -103,7 +118,10 @@ export async function runManagerAgent(
       `Identified ${problemCount} issue${problemCount === 1 ? '' : 's'} (${analysis.errorTypes.join(', ') || 'No known pattern'})`,
       analysis.summary
     );
-  } catch {
+  } catch (err: any) {
+    if (err?.name === 'AbortError' || signal?.aborted) {
+      throw err;
+    }
     const fallback = StaticAnalyzerFallback.analyze(language, code, description);
     analysis = {
       status: fallback.status,
@@ -149,6 +167,7 @@ export async function runManagerAgent(
   };
 
   while (cycle <= maxCycles) {
+    throwIfAborted(signal);
     // Step 2: Fixer
     updateAgent(
       'Fixer',
@@ -165,8 +184,10 @@ export async function runManagerAgent(
       analysis,
       cycle > 1 ? test : undefined,
       cycle > 1 ? review : undefined,
-      toolsUsed
+      toolsUsed,
+      trace
     );
+    throwIfAborted(signal);
 
     updateAgent(
       'Fixer',
@@ -180,9 +201,10 @@ export async function runManagerAgent(
 
     // Step 3: Tester
     if (testExecution) {
+      throwIfAborted(signal);
       updateAgent('Tester', 'Working', `Running smoke verification (Cycle ${cycle})`, undefined, cycle);
       try {
-        test = await runTesterAgent(fix.correctedCode, language, cycle, toolsUsed);
+        test = await runTesterAgent(fix.correctedCode, language, cycle, toolsUsed, trace);
         const statusLabel = test.unavailable
           ? 'Unavailable (Host execution disabled)'
           : !test.attempted
@@ -199,6 +221,9 @@ export async function runManagerAgent(
           cycle
         );
       } catch (err: any) {
+        if (err?.name === 'AbortError' || signal?.aborted) {
+          throw err;
+        }
         test = {
           attempted: false,
           success: false,
@@ -227,10 +252,14 @@ export async function runManagerAgent(
     }
 
     // Step 4: Reviewer
+    throwIfAborted(signal);
     updateAgent('Reviewer', 'Working', `Evaluating evidence & candidate (Cycle ${cycle})`, undefined, cycle);
     try {
       review = await runReviewerAgent(ai, language, code, analysis, fix, test);
-    } catch {
+    } catch (err: any) {
+      if (err?.name === 'AbortError' || signal?.aborted) {
+        throw err;
+      }
       review = evaluateCandidateReview(code, analysis, fix, test);
     }
 
@@ -273,6 +302,7 @@ export async function runManagerAgent(
   return {
     language,
     status: (analysis.status as any) || 'error_found',
+    verificationStatus: review.verificationStatus || 'unverified',
     summary: `${analysis.summary} ${review.summary}`.trim(),
     errorTypes: analysis.errorTypes,
     problems: analysis.problems,
@@ -306,7 +336,7 @@ export async function runManagerAgent(
     review,
     attempts: cycle,
     agentTimeline: timeline,
-    mcpActivity: mcpClient.getActivityLog(),
+    mcpActivity: mcpClient.getActivityLog({ requestId }),
     mcpToolsUsed: Array.from(toolsUsed),
     mcpStatus: 'Connected',
   };

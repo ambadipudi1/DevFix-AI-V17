@@ -49,10 +49,24 @@ export async function executeApplyPatch(args: ApplyPatchArgs): Promise<ApplyPatc
   }
 
   const resolvedRoot = path.resolve(workspacePath);
+  if (!fs.existsSync(resolvedRoot) || fs.lstatSync(resolvedRoot).isSymbolicLink()) {
+    throw new Error(`Security Violation: Invalid or missing workspace directory '${workspacePath}'.`);
+  }
+  const realRoot = fs.realpathSync(resolvedRoot);
   const targetPath = path.resolve(resolvedRoot, file);
 
   if (!targetPath.startsWith(resolvedRoot + path.sep)) {
     throw new Error(`Security Violation: Target path '${targetPath}' escapes workspace boundary.`);
+  }
+
+  if (fs.existsSync(targetPath)) {
+    if (fs.lstatSync(targetPath).isSymbolicLink()) {
+      throw new Error(`Security Violation: Cannot operate on symbolic link target '${file}'.`);
+    }
+    const realTarget = fs.realpathSync(targetPath);
+    if (!realTarget.startsWith(realRoot + path.sep)) {
+      throw new Error(`Security Violation: Resolved target '${file}' escapes workspace boundary.`);
+    }
   }
 
   if (operation === 'delete') {
@@ -71,6 +85,10 @@ export async function executeApplyPatch(args: ApplyPatchArgs): Promise<ApplyPatc
   const parentDir = path.dirname(targetPath);
   if (!fs.existsSync(parentDir)) {
     fs.mkdirSync(parentDir, { recursive: true });
+  }
+  const realParent = fs.realpathSync(parentDir);
+  if (realParent !== realRoot && !realParent.startsWith(realRoot + path.sep)) {
+    throw new Error(`Security Violation: Parent directory for '${file}' escapes workspace boundary.`);
   }
 
   // Write content

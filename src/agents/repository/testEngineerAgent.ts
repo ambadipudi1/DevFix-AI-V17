@@ -13,8 +13,16 @@ export interface TestVerificationResult {
 
 export async function runTestEngineerAgent(
   repo: RepositoryRecord,
-  reproductionCommand: string
+  reproductionCommand: string,
+  requestId?: string,
+  signal?: AbortSignal
 ): Promise<TestVerificationResult> {
+  if (signal?.aborted) {
+    const err = new Error('Verification cancelled.');
+    err.name = 'AbortError';
+    throw err;
+  }
+
   const mcpRes = await mcpServer.executeTool({
     tool: 'run_tests',
     arguments: {
@@ -23,6 +31,9 @@ export async function runTestEngineerAgent(
       timeoutMs: 8000,
     },
     requesterAgent: 'Test Engineer Agent',
+    userId: repo.userId,
+    requestId,
+    signal,
   });
 
   const data = mcpRes.data;

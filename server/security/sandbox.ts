@@ -50,8 +50,15 @@ export class SecureSandbox {
   public static async execute(
     language: string,
     code: string,
-    requestId: string = 'sandbox_req'
+    requestId: string = 'sandbox_req',
+    signal?: AbortSignal
   ): Promise<SandboxExecutionResult> {
+    if (signal?.aborted) {
+      const abortErr = new Error('Sandbox execution cancelled.');
+      abortErr.name = 'AbortError';
+      throw abortErr;
+    }
+
     const startTime = Date.now();
     const langKey = (language || '').toLowerCase().trim();
 
@@ -138,10 +145,11 @@ export class SecureSandbox {
 
       const timeoutMs = config.executionLimits.executionTimeoutMs;
 
-      return await new Promise<SandboxExecutionResult>((resolve) => {
+      return await new Promise<SandboxExecutionResult>((resolve, reject) => {
         let stdout = '';
         let stderr = '';
         let killed = false;
+        let aborted = false;
 
         const child = spawn(langConfig.cmd, langConfig.getArgs(scriptPath), {
           cwd: sandboxDir,
@@ -150,6 +158,23 @@ export class SecureSandbox {
         });
 
         child.stdin?.end();
+
+        const onAbort = () => {
+          aborted = true;
+          clearTimeout(timer);
+          try {
+            child.kill('SIGKILL');
+          } catch {
+            // ignore
+          }
+          const abortErr = new Error('Sandbox execution cancelled by client disconnect.');
+          abortErr.name = 'AbortError';
+          reject(abortErr);
+        };
+
+        if (signal) {
+          signal.addEventListener('abort', onAbort, { once: true });
+        }
 
         const timer = setTimeout(() => {
           killed = true;
@@ -178,6 +203,9 @@ export class SecureSandbox {
 
         child.on('close', (code) => {
           clearTimeout(timer);
+          if (signal) signal.removeEventListener('abort', onAbort);
+          if (aborted) return;
+
           const duration = Date.now() - startTime;
           metrics.recordMcpCall('run_code', duration, !killed && code === 0);
 
@@ -210,6 +238,9 @@ export class SecureSandbox {
 
         child.on('error', (err) => {
           clearTimeout(timer);
+          if (signal) signal.removeEventListener('abort', onAbort);
+          if (aborted) return;
+
           const duration = Date.now() - startTime;
           const msg = `Failed to spawn process for ${language}: ${err.message}`;
           metrics.recordError(requestId, 'EXECUTION_ERROR', 'SANDBOX', msg);

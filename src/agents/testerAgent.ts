@@ -21,14 +21,16 @@ export async function runTesterAgent(
   code: string,
   language: string,
   attempt: number = 1,
-  toolsUsed?: Set<string>
+  toolsUsed?: Set<string>,
+  trace?: { requestId?: string; userId?: string; signal?: AbortSignal }
 ): Promise<TestResult> {
   const mcpResult = await mcpClient.runCode(
     {
       language,
       code,
     },
-    'Tester'
+    'Tester',
+    trace
   );
   toolsUsed?.add('run_code');
 

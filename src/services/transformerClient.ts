@@ -224,23 +224,26 @@ export const transformerClient = {
     const decoder = new TextDecoder();
     let buffer = '';
     let finalResult: any = null;
+    let streamError: string | null = null;
 
     const processChunk = (chunkText: string) => {
       const lines = chunkText.split('\n\n');
       for (const line of lines) {
-        const trimmed = line.trim();
-        if (trimmed.startsWith('data: ')) {
-          try {
-            const data = JSON.parse(trimmed.slice(6));
-            if (data.type === 'progress' && data.progress) {
-              onProgress(data.progress);
-            } else if (data.type === 'completed') {
-              finalResult = data.result;
-            } else if (data.type === 'error') {
-              throw new Error(data.error);
+        for (const raw of line.split('\n')) {
+          const trimmed = raw.trim();
+          if (trimmed.startsWith('data: ')) {
+            try {
+              const data = JSON.parse(trimmed.slice(6));
+              if (data.type === 'progress' && data.progress) {
+                onProgress(data.progress);
+              } else if (data.type === 'completed') {
+                finalResult = data.result;
+              } else if (data.type === 'error') {
+                streamError = data.error || 'Training stream failed.';
+              }
+            } catch {
+              // ignore incomplete SSE JSON fragments
             }
-          } catch (e: any) {
-            if (e.message && !e.message.includes('JSON')) throw e;
           }
         }
       }
@@ -259,6 +262,14 @@ export const transformerClient = {
       for (const part of parts) {
         processChunk(part);
       }
+    }
+
+    if (streamError) {
+      throw new Error(streamError);
+    }
+
+    if (!finalResult) {
+      throw new Error('Training stream interrupted before receiving completion summary.');
     }
 
     return finalResult;

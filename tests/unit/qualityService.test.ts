@@ -50,11 +50,22 @@ export async function runContinuousQualityTests() {
     assert.strictEqual(resolved?.resolved, true, 'Alert must be marked resolved');
   }
 
-  // Test 4: Trigger Continuous Maintenance Cycle
-  const cycleResult = await ContinuousQualityService.triggerContinuousMaintenanceCycle('repo_demo_01');
+  // Test 4: Trigger Continuous Maintenance Cycle on isolated repo ID (preserves pure demo_fixture provenance on repo_demo_01)
+  const isolatedCycleRepoId = 'repo_quality_cycle_isolated';
+  db.recordTestRun({
+    repositoryId: isolatedCycleRepoId,
+    module: 'src/core',
+    testName: 'CoreSuite.health',
+    passed: true,
+    durationMs: 42,
+    timestamp: new Date().toISOString(),
+    provenance: 'observed',
+  });
+  const cycleResult = await ContinuousQualityService.triggerContinuousMaintenanceCycle(isolatedCycleRepoId);
   assert(cycleResult.scanId.startsWith('qscan_'), 'Scan ID must be prefixed with qscan_');
   assert(cycleResult.durationMs >= 0, 'Duration must be non-negative');
   assert(cycleResult.metrics.healthScore > 0, 'Health score must be greater than 0');
+  assert.strictEqual(cycleResult.metrics.provenance, 'observed', 'Isolated maintenance cycle must record observed provenance');
 
   console.log('  ✔ Continuous Quality Service Unit Tests passed.');
 }

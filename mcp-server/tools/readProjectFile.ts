@@ -40,18 +40,17 @@ export async function executeReadProjectFile(
   }
 
   // Reject explicit path traversal sequences
-  if (rawPath.includes('..') || rawPath.startsWith('~')) {
-    throw new Error('Security Error: Path traversal (..) is strictly prohibited.');
+  if (rawPath.includes('\0') || rawPath.includes('..') || rawPath.startsWith('~') || path.isAbsolute(rawPath)) {
+    throw new Error('Security Error: Path traversal or absolute path is strictly prohibited.');
   }
 
-  const workspaceRoot = path.resolve(process.cwd());
-  // Normalize and resolve against workspace root
-  const cleaned = rawPath.replace(/^[/\\]+/, ''); // strip leading slashes
+  const workspaceRoot = args.workspacePath ? path.resolve(args.workspacePath) : path.resolve(process.cwd());
+  const cleaned = rawPath.replace(/^[/\\]+/, '');
   const targetPath = path.resolve(workspaceRoot, cleaned);
 
-  // Enforce boundary: target must be inside workspaceRoot
-  if (!targetPath.startsWith(workspaceRoot)) {
-    throw new Error('Security Error: Access to files outside the project root is forbidden.');
+  // Enforce strict boundary (+ path.sep)
+  if (!targetPath.startsWith(workspaceRoot + path.sep)) {
+    throw new Error('Security Error: Access to files outside the workspace root is forbidden.');
   }
 
   const relativePath = path.relative(workspaceRoot, targetPath);
@@ -67,23 +66,32 @@ export async function executeReadProjectFile(
     throw new Error(`File not found: "${relativePath}".`);
   }
 
-  const stat = fs.statSync(targetPath);
-  if (!stat.isFile()) {
+  const lstat = fs.lstatSync(targetPath);
+  if (lstat.isSymbolicLink()) {
+    throw new Error(`Security Error: Symbolic link access is prohibited: "${relativePath}".`);
+  }
+  if (!lstat.isFile()) {
     throw new Error(`Specified path is not a regular file: "${relativePath}".`);
   }
 
-  // File size limit: 256KB
-  if (stat.size > 256 * 1024) {
-    throw new Error(`File size (${Math.round(stat.size / 1024)}KB) exceeds 256KB limit.`);
+  const realRoot = fs.realpathSync(workspaceRoot);
+  const realTarget = fs.realpathSync(targetPath);
+  if (!realTarget.startsWith(realRoot + path.sep)) {
+    throw new Error('Security Error: Resolved target escapes workspace boundary.');
   }
 
-  const content = fs.readFileSync(targetPath, 'utf-8');
+  // File size limit: 256KB
+  if (lstat.size > 256 * 1024) {
+    throw new Error(`File size (${Math.round(lstat.size / 1024)}KB) exceeds 256KB limit.`);
+  }
+
+  const content = fs.readFileSync(realTarget, 'utf8');
   const linesCount = content.split('\n').length;
 
   return {
     path: relativePath,
     content,
-    sizeBytes: stat.size,
+    sizeBytes: lstat.size,
     linesCount,
   };
 }

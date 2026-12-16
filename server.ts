@@ -7,6 +7,7 @@ import { createServer as createViteServer } from 'vite';
 
 // Server Configuration & Middlewares
 import { config, getSafeConfigSummary } from './server/config/env';
+import { getAllowedViteHosts } from './server/config/allowedHosts';
 import { requestIdMiddleware } from './server/observability/requestId';
 import { securityHeadersMiddleware } from './server/middleware/securityHeaders';
 import { rateLimiters } from './server/middleware/rateLimiter';
@@ -19,7 +20,7 @@ import { asyncHandler } from './server/middleware/asyncHandler';
 import { logger } from './server/observability/logger';
 import { metrics } from './server/observability/metrics';
 import { tracer } from './server/observability/tracer';
-import { db } from './server/database/db';
+import { db, VerificationStatus } from './server/database/db';
 import { callGeminiWithRetry } from './server/services/geminiCaller';
 import { runDebugPipeline } from './server/services/debugPipeline';
 
@@ -107,6 +108,16 @@ app.get('/api/mcp/tools', (_req, res) => {
   });
 });
 
+function isPathInsideOrEqual(targetPath: string, rootPath: string): boolean {
+  try {
+    const resolvedTarget = fs.existsSync(targetPath) ? fs.realpathSync(targetPath) : path.resolve(targetPath);
+    const resolvedRoot = fs.existsSync(rootPath) ? fs.realpathSync(rootPath) : path.resolve(rootPath);
+    return resolvedTarget === resolvedRoot || resolvedTarget.startsWith(resolvedRoot + path.sep);
+  } catch {
+    return false;
+  }
+}
+
 app.post(
   '/api/mcp/call',
   rateLimiters.execution,
@@ -115,14 +126,84 @@ app.post(
   asyncHandler(async (req, res) => {
     const startTime = Date.now();
     const requestId = req.id || 'mcp_call';
+    const tool = req.body.tool as string;
+    const toolArgs = (req.body.arguments || {}) as Record<string, any>;
+    const isAdmin = req.userRole === 'admin';
+    const ownedRepos = db.getRepositories(req.userId, isAdmin);
+
+    const workspaceBoundTools = new Set([
+      'apply_patch',
+      'generate_diff',
+      'run_tests',
+      'git_status',
+      'git_diff',
+      'search_project',
+    ]);
+
+    if (workspaceBoundTools.has(tool) || typeof toolArgs.workspacePath === 'string' || typeof toolArgs.originalPath === 'string') {
+      const wsPath = toolArgs.workspacePath;
+      const origPath = toolArgs.originalPath;
+
+      if (typeof wsPath !== 'string' || !wsPath.trim()) {
+        return res.status(403).json({
+          success: false,
+          error: { code: 'FORBIDDEN', message: 'Authorized repository workspacePath is required for this MCP tool.' },
+        });
+      }
+
+      const matchingRepo = ownedRepos.find((r) => isPathInsideOrEqual(wsPath, r.workspacePath));
+      if (!matchingRepo) {
+        return res.status(403).json({
+          success: false,
+          error: { code: 'FORBIDDEN', message: 'Forbidden: workspacePath does not belong to an owned repository.' },
+        });
+      }
+
+      if (typeof origPath === 'string' && !isPathInsideOrEqual(origPath, matchingRepo.originalPath)) {
+        return res.status(403).json({
+          success: false,
+          error: { code: 'FORBIDDEN', message: 'Forbidden: originalPath does not belong to the authorized repository.' },
+        });
+      }
+    }
+
+    const telemetryTools = new Set([
+      'get_repository_history',
+      'get_test_history',
+      'get_build_history',
+      'get_security_history',
+      'get_dependency_history',
+      'get_performance_history',
+      'get_change_hotspots',
+      'get_maintenance_history',
+    ]);
+    if (telemetryTools.has(tool)) {
+      const repoId = typeof toolArgs.repositoryId === 'string' && toolArgs.repositoryId.trim()
+        ? toolArgs.repositoryId.trim()
+        : 'repo_demo_01';
+      if (repoId !== 'repo_demo_01' && !isAdmin) {
+        const repo = db.getRepositoryById(repoId);
+        if (!repo || repo.userId !== req.userId) {
+          return res.status(403).json({
+            success: false,
+            error: { code: 'FORBIDDEN', message: 'Forbidden: you do not own this repository telemetry.' },
+          });
+        }
+      }
+    }
+
     try {
-      const response = await mcpServer.executeTool(req.body);
+      const response = await mcpServer.executeTool({
+        ...req.body,
+        userId: req.userId,
+        requestId,
+      });
       const duration = Date.now() - startTime;
-      metrics.recordMcpCall(req.body.tool, duration, Boolean(response.success));
+      metrics.recordMcpCall(tool, duration, Boolean(response.success));
       return res.json(response);
     } catch (err: any) {
       const duration = Date.now() - startTime;
-      metrics.recordMcpCall(req.body.tool || 'unknown', duration, false);
+      metrics.recordMcpCall(tool || 'unknown', duration, false);
       metrics.recordError(requestId, 'MCP_ERROR', 'MCP_SERVER', err?.message || 'MCP execution failed');
       return res.status(500).json({
         success: false,
@@ -138,13 +219,41 @@ app.post(
 app.get('/api/mcp/activity', requireAuth, requireAdmin, (_req, res) => {
   res.json({
     status: 'ok',
-    activity: mcpServer.getActivityLog(),
+    activity: mcpServer.getActivityLog({ isAdmin: true }),
   });
 });
 
 // ==========================================
 // Multi-Agent Debugging Endpoints (Unified Pipeline)
 // ==========================================
+
+function resolveSessionVerificationStatus(originalCode: string, result: any): {
+  status: VerificationStatus;
+  verificationPassed: boolean;
+} {
+  const verificationPassed = Boolean(
+    result?.review?.approved && result?.execution?.attempted && result?.execution?.success
+  );
+  const corrected = typeof result?.correctedCode === 'string' ? result.correctedCode : originalCode;
+  const hasCandidate = corrected.trim() !== originalCode.trim();
+
+  if (verificationPassed) {
+    return { status: 'verified', verificationPassed: true };
+  }
+  if (result?.verificationStatus === 'cancelled') {
+    return { status: 'cancelled', verificationPassed: false };
+  }
+  if (result?.execution?.attempted && !result?.execution?.success) {
+    return { status: 'failed', verificationPassed: false };
+  }
+  if (!hasCandidate && result?.status !== 'no_error') {
+    return { status: 'no_candidate', verificationPassed: false };
+  }
+  return {
+    status: (result?.verificationStatus as VerificationStatus) || 'unverified',
+    verificationPassed: false,
+  };
+}
 
 app.post(
   '/api/devfix/debug-stream',
@@ -159,16 +268,18 @@ app.post(
     const requestId = req.id || `stream_${Date.now()}`;
     const startTime = Date.now();
     let streamClosed = false;
+    const abortController = new AbortController();
     res.on('close', () => {
       if (!res.writableEnded) {
         streamClosed = true;
+        abortController.abort();
       }
     });
 
     tracer.startTrace(requestId, 'debug_stream', req.userId);
 
     const sendEvent = (data: any) => {
-      if (!streamClosed && !res.writableEnded) {
+      if (!streamClosed && !abortController.signal.aborted && !res.writableEnded) {
         res.write(`data: ${JSON.stringify(data)}\n\n`);
       }
     };
@@ -183,6 +294,8 @@ app.post(
         testExecution,
         preferredModel,
         requestId,
+        userId: req.userId,
+        signal: abortController.signal,
         onProgress: (event) => {
           sendEvent({
             type: 'timeline',
@@ -199,28 +312,33 @@ app.post(
 
       // Persist server-side only for authenticated users (anonymous sessions stay in browser localStorage)
       if (req.userId) {
-        db.saveSession({
+        const resolved = resolveSessionVerificationStatus(code, finalResult);
+        const saved = db.saveSession({
           userId: req.userId,
           language: language || 'Python',
           originalCode: code,
           problemSummary: finalResult.summary || 'Code analysis',
           finalFixedCode: finalResult.correctedCode || code,
-          status: (finalResult.status as any) || 'fixed',
+          status: resolved.status,
+          verificationStatus: resolved.status,
           modelUsed: finalResult.engineUsed || finalResult.modelTarget || 'staticAnalysis',
           attempts: finalResult.attempts || 1,
           durationMs: duration,
-          verificationPassed: Boolean(
-            finalResult.review?.approved &&
-              finalResult.execution?.attempted &&
-              finalResult.execution?.success
-          ),
+          verificationPassed: resolved.verificationPassed,
           mcpToolsUsed: finalResult.mcpToolsUsed || [],
         });
+        (finalResult as any).sessionId = saved.id;
       }
 
       sendEvent({ type: 'result', data: finalResult });
       if (!res.writableEnded) res.end();
     } catch (error: any) {
+      if (error?.name === 'AbortError' || abortController.signal.aborted) {
+        logger.info('debug_stream_cancelled', requestId, { userId: req.userId });
+        tracer.finishTrace(requestId, 'error', undefined, 'Cancelled by client');
+        if (!res.writableEnded) res.end();
+        return;
+      }
       logger.error('debug_stream_error', requestId, 'PIPELINE_ERROR', error?.message || 'Pipeline error', 'ORCHESTRATOR');
       tracer.finishTrace(requestId, 'error', undefined, error?.message);
       sendEvent({
@@ -249,27 +367,29 @@ app.post(
       testExecution,
       preferredModel,
       requestId,
+      userId: req.userId,
     });
 
     const duration = Date.now() - startTime;
     metrics.recordApiRequest(duration, true);
 
     if (req.userId) {
-      db.saveSession({
+      const resolved = resolveSessionVerificationStatus(code, result);
+      const saved = db.saveSession({
         userId: req.userId,
         language: language || 'Python',
         originalCode: code,
         problemSummary: result.summary,
         finalFixedCode: result.correctedCode,
-        status: (result.status as any) || 'fixed',
+        status: resolved.status,
+        verificationStatus: resolved.status,
         modelUsed: result.engineUsed || result.modelTarget || 'staticAnalysis',
         attempts: result.attempts || 1,
         durationMs: duration,
-        verificationPassed: Boolean(
-          result.review?.approved && result.execution?.attempted && result.execution?.success
-        ),
+        verificationPassed: resolved.verificationPassed,
         mcpToolsUsed: result.mcpToolsUsed || [],
       });
+      (result as any).sessionId = saved.id;
     }
 
     return res.json(result);
@@ -533,11 +653,11 @@ app.use('/api', (req, res) => {
 app.use(errorHandler);
 
 export function resolveDistDir(): string | null {
+  // Strictly resolve isolated client build directory (`dist/client`) so `dist/server.js` is never in static root
   const candidates = [
-    path.resolve(__dirname, 'dist'),
-    __dirname,
-    path.resolve(process.cwd(), 'dist'),
-    path.resolve(__dirname, '..'),
+    path.resolve(__dirname, 'client'),
+    path.resolve(__dirname, 'dist', 'client'),
+    path.resolve(process.cwd(), 'dist', 'client'),
   ];
 
   for (const candidate of candidates) {
@@ -560,6 +680,7 @@ export async function startServer() {
         middlewareMode: true,
         port: PORT,
         host: '0.0.0.0',
+        allowedHosts: getAllowedViteHosts(),
         hmr: process.env.DISABLE_HMR !== 'true',
         watch: process.env.DISABLE_HMR === 'true' ? null : {},
       },
@@ -573,7 +694,7 @@ export async function startServer() {
         'missing_built_assets',
         'sys_init',
         'ASSET_ERROR',
-        'Production frontend bundle (index.html) not found. Run "npm run build" before starting in production mode.',
+        'Production frontend bundle (dist/client/index.html) not found. Run "npm run build" before starting in production mode.',
         'STATIC_SERVER'
       );
       app.get('*', (_req, res) => {
@@ -586,6 +707,15 @@ export async function startServer() {
         });
       });
     } else {
+      app.use((req, res, next) => {
+        if (req.path === '/server.js' || req.path.startsWith('/dist/') || req.path.endsWith('.map')) {
+          return res.status(404).json({
+            success: false,
+            error: { code: 'NOT_FOUND', message: 'Resource not found.' },
+          });
+        }
+        return next();
+      });
       app.use(express.static(distPath));
       app.get('*', (_req, res) => {
         res.sendFile(path.join(distPath, 'index.html'));

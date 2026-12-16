@@ -17,7 +17,7 @@ import { authFetch } from './authClient';
 export interface IMCPServerProvider {
   executeTool(request: MCPToolRequest): Promise<MCPToolResponse>;
   listTools(): MCPToolDefinition[];
-  getActivityLog(): MCPActivityEvent[];
+  getActivityLog(filter?: { userId?: string; isAdmin?: boolean; requestId?: string }): MCPActivityEvent[];
 }
 
 export class DevFixMCPClient {
@@ -113,17 +113,27 @@ export class DevFixMCPClient {
   public async callTool<T = any>(
     toolName: string,
     args: Record<string, unknown>,
-    requesterAgent: string = 'Agent'
+    requesterAgent: string = 'Agent',
+    trace?: { requestId?: string; userId?: string; signal?: AbortSignal }
   ): Promise<MCPToolResponse<T>> {
     const request: MCPToolRequest = {
       tool: toolName,
       arguments: args,
       requesterAgent,
+      ...(trace?.userId ? { userId: trace.userId } : {}),
+      ...(trace?.requestId ? { requestId: trace.requestId } : {}),
+      ...(trace?.signal ? { signal: trace.signal } : {}),
     };
 
     if (this.serverProvider) {
       const response = await this.serverProvider.executeTool(request);
-      const recent = this.serverProvider.getActivityLog()[0];
+      const recent = this.serverProvider.getActivityLog(
+        trace?.requestId
+          ? { requestId: trace.requestId }
+          : trace?.userId
+          ? { userId: trace.userId }
+          : undefined
+      )[0];
       if (recent) {
         this.recordLocalActivity(recent);
       }
@@ -226,9 +236,10 @@ export class DevFixMCPClient {
 
   public async runCode(
     args: RunCodeArgs,
-    requesterAgent: string = 'Tester'
+    requesterAgent: string = 'Tester',
+    trace?: { requestId?: string; userId?: string; signal?: AbortSignal }
   ): Promise<RunCodeResult> {
-    const response = await this.callTool<RunCodeResult>('run_code', args as any, requesterAgent);
+    const response = await this.callTool<RunCodeResult>('run_code', args as any, requesterAgent, trace);
     if (response.data) {
       return response.data;
     }
@@ -246,12 +257,14 @@ export class DevFixMCPClient {
 
   public async readProjectFile(
     args: ReadProjectFileArgs,
-    requesterAgent: string = 'Analyzer'
+    requesterAgent: string = 'Analyzer',
+    trace?: { requestId?: string; userId?: string }
   ): Promise<ReadProjectFileResult> {
     const response = await this.callTool<ReadProjectFileResult>(
       'read_project_file',
       args as any,
-      requesterAgent
+      requesterAgent,
+      trace
     );
     if (!response.success || !response.data) {
       throw new Error(response.error || 'Failed to read project file through MCP');
@@ -261,12 +274,14 @@ export class DevFixMCPClient {
 
   public async inspectProject(
     args: InspectProjectArgs = {},
-    requesterAgent: string = 'Analyzer'
+    requesterAgent: string = 'Analyzer',
+    trace?: { requestId?: string; userId?: string }
   ): Promise<InspectProjectResult> {
     const response = await this.callTool<InspectProjectResult>(
       'inspect_project',
       args as any,
-      requesterAgent
+      requesterAgent,
+      trace
     );
     if (!response.success || !response.data) {
       throw new Error(response.error || 'Failed to inspect project through MCP');
@@ -276,12 +291,14 @@ export class DevFixMCPClient {
 
   public async searchDocumentation(
     args: SearchDocumentationArgs,
-    requesterAgent: string = 'Fixer'
+    requesterAgent: string = 'Fixer',
+    trace?: { requestId?: string; userId?: string }
   ): Promise<SearchDocumentationResult> {
     const response = await this.callTool<SearchDocumentationResult>(
       'search_documentation',
       args as any,
-      requesterAgent
+      requesterAgent,
+      trace
     );
     if (!response.success || !response.data) {
       throw new Error(response.error || 'Failed to search documentation through MCP');
@@ -289,11 +306,15 @@ export class DevFixMCPClient {
     return response.data;
   }
 
-  public getActivityLog(): MCPActivityEvent[] {
+  public getActivityLog(filter?: { userId?: string; isAdmin?: boolean; requestId?: string }): MCPActivityEvent[] {
     if (this.serverProvider) {
-      return this.serverProvider.getActivityLog();
+      return this.serverProvider.getActivityLog(filter);
     }
     return [...this.clientActivityLog];
+  }
+
+  public clearClientActivity(): void {
+    this.clientActivityLog = [];
   }
 
   public async fetchActivityLog(): Promise<MCPActivityEvent[]> {

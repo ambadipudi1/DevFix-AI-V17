@@ -19,7 +19,7 @@ export const codeExecutionTool = {
     return ['python', 'javascript', 'typescript'].includes(lang);
   },
 
-  async executeCode(code: string, language: string): Promise<RawExecutionResult> {
+  async executeCode(code: string, language: string, signal?: AbortSignal): Promise<RawExecutionResult> {
     const lang = (language || '').trim().toLowerCase();
 
     if (!this.isLanguageSupported(lang)) {
@@ -36,7 +36,7 @@ export const codeExecutionTool = {
       };
     }
 
-    const res = await SecureSandbox.execute(language, code, 'code_exec_tool');
+    const res = await SecureSandbox.execute(language, code, 'code_exec_tool', signal);
     return {
       attempted: res.attempted,
       success: res.success,

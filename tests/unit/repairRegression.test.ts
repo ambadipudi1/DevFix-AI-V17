@@ -16,9 +16,18 @@ import {
 } from '../../server/services/geminiCaller';
 import { evaluateCandidateReview, runReviewerAgent } from '../../src/agents/reviewerAgent';
 import { geminiService } from '../../src/services/geminiService';
+import { transformerClient } from '../../src/services/transformerClient';
+import { storageService } from '../../src/services/storage';
 import { runTransformerBridgeCommand, validateAndClampTrainParams } from '../../src/services/transformerBridge';
 import { ContinuousQualityService } from '../../src/services/qualityService';
 import { ExecutionPolicy } from '../../server/security/executionPolicy';
+import { WorkspaceManager } from '../../server/workspace/workspaceManager';
+import { mcpServer } from '../../mcp-server/server';
+import {
+  parseGenuineTestCounts,
+  runRegressionCheckerAgent,
+} from '../../src/agents/repository/regressionCheckerAgent';
+import { getAllowedViteHosts } from '../../server/config/allowedHosts';
 
 export async function runRepairRegressionUnitTests(): Promise<void> {
   console.log('  ▶ Running Repair Regression Unit Tests (AUTH, DB, REPO, DBG, AI, SSE, LAB)...');
@@ -151,6 +160,66 @@ export async function runRepairRegressionUnitTests(): Promise<void> {
       symlinkErr = err.message;
     }
     assert.ok(symlinkErr.includes('Symbolic link'), 'POSIX symlink zip entries must be rejected');
+
+    // Duplicate ZIP entry rejection (case/path-normalized AND exact binary duplicate)
+    const dupCaseZip = new AdmZip();
+    dupCaseZip.addFile('dup.txt', Buffer.from('first'));
+    dupCaseZip.addFile('DUP.txt', Buffer.from('second'));
+    let dupCaseErr = '';
+    try {
+      const unexpected = await RepositoryImporter.importFromZip(dupCaseZip.toBuffer(), 'dup-case-zip', 'usr_test');
+      if (unexpected?.id) {
+        const { db: globalDb } = await import('../../server/database/db');
+        globalDb.deleteRepository(unexpected.id);
+      }
+    } catch (err: any) {
+      dupCaseErr = err.message;
+    }
+    assert.ok(dupCaseErr.includes('Duplicate ZIP entry'), 'Case-duplicate ZIP entries must be rejected');
+
+    const rawDupZip = new AdmZip();
+    rawDupZip.addFile('dup_1.txt', Buffer.from('first'));
+    rawDupZip.addFile('dup_2.txt', Buffer.from('second'));
+    const rawDupBuf = rawDupZip.toBuffer();
+    while (true) {
+      const idx = rawDupBuf.indexOf('dup_2.txt');
+      if (idx === -1) break;
+      Buffer.from('dup_1.txt').copy(rawDupBuf, idx);
+    }
+    let rawDupErr = '';
+    try {
+      const unexpected = await RepositoryImporter.importFromZip(rawDupBuf, 'raw-dup-zip', 'usr_test');
+      if (unexpected?.id) {
+        const { db: globalDb } = await import('../../server/database/db');
+        globalDb.deleteRepository(unexpected.id);
+      }
+    } catch (err: any) {
+      rawDupErr = err.message;
+    }
+    assert.ok(/duplicate entry|duplicate zip/i.test(rawDupErr), 'Exact binary duplicate ZIP entries must be rejected');
+
+    // Explicit allowedHosts helper never emits wildcard '*' or boolean true
+    const allowedHosts = getAllowedViteHosts();
+    assert.ok(allowedHosts.includes('localhost') && allowedHosts.includes('127.0.0.1'));
+    assert.strictEqual(allowedHosts.some((h) => h === '*' || h === 'true'), false);
+
+    // Regression test count parser never fabricates counts for unknown or zero-test outputs
+    const unknownParsed = parseGenuineTestCounts('All tests finished cleanly.');
+    assert.strictEqual(unknownParsed.totalTests, null);
+    assert.strictEqual(unknownParsed.passedTests, null);
+    assert.strictEqual(unknownParsed.failedTests, null);
+    assert.strictEqual(unknownParsed.skippedTests, null);
+
+    const zeroParsed = parseGenuineTestCounts('# tests 0\n# pass 0\n# fail 0');
+    assert.strictEqual(zeroParsed.totalTests, 0);
+    assert.strictEqual(zeroParsed.passedTests, 0);
+    assert.strictEqual(zeroParsed.failedTests, 0);
+
+    const tapParsed = parseGenuineTestCounts('TAP version 13\n# tests 4\n# pass 3\n# fail 1\n# skipped 0');
+    assert.strictEqual(tapParsed.totalTests, 4);
+    assert.strictEqual(tapParsed.passedTests, 3);
+    assert.strictEqual(tapParsed.failedTests, 1);
+    assert.strictEqual(tapParsed.skippedTests, 0);
 
     // 4. DBG-01..03: Unified pipeline & deterministic Reviewer/StaticAnalyzer behavior
     const cleanPython = 'def greet(name):\n    return f"Hello {name}"\n';
@@ -397,6 +466,391 @@ export async function runRepairRegressionUnitTests(): Promise<void> {
 
     const labStatus = await runTransformerBridgeCommand(['status']);
     assert.ok(['pytorch', 'simulation', 'unavailable'].includes(labStatus.mode), 'Transformer status must report honest mode');
+
+    // 8. TRAN-SSE: Interrupted & errored transformer training SSE streams throw explicit errors
+    const origFetch2 = globalThis.fetch;
+    try {
+      const encoder = new TextEncoder();
+      globalThis.fetch = (async () => {
+        const stream = new ReadableStream({
+          start(controller) {
+            controller.enqueue(encoder.encode('data: {"type":"progress","progress":{"epoch":1,"total_epochs":2,"train_loss":1.2,"val_loss":1.3}}\n\n'));
+            controller.close();
+          },
+        });
+        return new Response(stream, { status: 200, headers: { 'Content-Type': 'text/event-stream' } });
+      }) as any;
+
+      await assert.rejects(
+        () => transformerClient.streamTraining({ epochs: 2, lr: 0.001, d_model: 128, heads: 4, layers: 2 }, () => {}),
+        /interrupted before receiving completion summary/
+      );
+
+      globalThis.fetch = (async () => {
+        const stream = new ReadableStream({
+          start(controller) {
+            controller.enqueue(encoder.encode('data: {"type":"error","error":"Training worker exited"}\n\n'));
+            controller.close();
+          },
+        });
+        return new Response(stream, { status: 200, headers: { 'Content-Type': 'text/event-stream' } });
+      }) as any;
+
+      await assert.rejects(
+        () => transformerClient.streamTraining({ epochs: 2, lr: 0.001, d_model: 128, heads: 4, layers: 2 }, () => {}),
+        /Training worker exited/
+      );
+    } finally {
+      globalThis.fetch = origFetch2;
+    }
+
+    // 9. MCP-ISO: Cross-user & request-scoped MCP activity log isolation
+    await mcpServer.executeTool({
+      tool: 'search_documentation',
+      arguments: { query: 'async', technology: 'Python' },
+      requesterAgent: 'TestAgentA',
+      userId: 'usr_iso_a',
+      requestId: 'req_iso_a',
+    });
+    await mcpServer.executeTool({
+      tool: 'search_documentation',
+      arguments: { query: 'promises', technology: 'JavaScript' },
+      requesterAgent: 'TestAgentB',
+      userId: 'usr_iso_b',
+      requestId: 'req_iso_b',
+    });
+    assert.strictEqual(mcpServer.getActivityLog().length, 0, 'Unfiltered getActivityLog() must return empty array');
+    const userALogs = mcpServer.getActivityLog({ userId: 'usr_iso_a' });
+    assert.ok(userALogs.length >= 2);
+    assert.ok(userALogs.every((e) => e.requesterAgent === 'TestAgentA'), 'User A logs must exclude User B activity');
+    const reqBLogs = mcpServer.getActivityLog({ requestId: 'req_iso_b' });
+    assert.ok(reqBLogs.length >= 2);
+    assert.ok(reqBLogs.every((e) => e.requesterAgent === 'TestAgentB'), 'Request B logs must exclude Request A activity');
+
+    // 10. STORAGE-ISO: Browser localStorage session scoping separates users & guests
+    const origLocalStorage = (globalThis as any).localStorage;
+    try {
+      const store = new Map<string, string>();
+      (globalThis as any).localStorage = {
+        getItem: (k: string) => (store.has(k) ? store.get(k)! : null),
+        setItem: (k: string, v: string) => store.set(k, v),
+        removeItem: (k: string) => store.delete(k),
+      };
+      storageService.saveSession(
+        {
+          id: 'sess_u1',
+          timestamp: new Date().toISOString(),
+          language: 'Python',
+          code: 'print(1)',
+          description: 'User 1 session',
+          debuggingResult: {
+            language: 'Python',
+            status: 'no_error',
+            summary: 'ok',
+            errorTypes: [],
+            problems: [],
+            correctedCode: 'print(1)',
+            changes: [],
+            example: { input: '', expectedOutput: '' },
+            learningTip: '',
+          },
+        },
+        'usr_1'
+      );
+      assert.strictEqual(storageService.getSessions('usr_1').length, 1);
+      assert.strictEqual(storageService.getSessions('usr_2').length, 0, 'User 2 must not read User 1 local sessions');
+      assert.strictEqual(storageService.getSessions(null).length, 0, 'Guest must not read User 1 local sessions');
+    } finally {
+      (globalThis as any).localStorage = origLocalStorage;
+    }
+
+    // 11. PATCH-GATE: Verify WorkspaceManager.applyApprovedPatchToSource rejects empty, unverified, failed-test, review-rejected, missing-evidence, and stale-hash patches
+    const { db: globalDb } = await import('../../server/database/db');
+    const srcRoot = path.join(tempDir, 'src_repo');
+    const wsRoot = path.join(tempDir, 'ws_repo');
+    fs.mkdirSync(path.join(srcRoot, 'src'), { recursive: true });
+    fs.mkdirSync(path.join(wsRoot, 'src'), { recursive: true });
+    fs.writeFileSync(path.join(srcRoot, 'src', 'app.js'), 'module.exports = () => 1;\n', 'utf8');
+    fs.writeFileSync(path.join(wsRoot, 'src', 'app.js'), 'module.exports = () => 2;\n', 'utf8');
+
+    const testRepo = globalDb.createRepository({
+      userId: 'usr_patch_gate',
+      name: 'patch-gate-test',
+      originalPath: srcRoot,
+      workspacePath: wsRoot,
+      languages: ['JavaScript'],
+      frameworks: [],
+      entryPoints: ['src/app.js'],
+      filesCount: 1,
+      status: 'ready',
+    });
+
+    try {
+      const sourceHash = WorkspaceManager.computeSnapshotHash(srcRoot, ['src/app.js']);
+      const candidateHash = WorkspaceManager.computeSnapshotHash(wsRoot, ['src/app.js']);
+      const issue = globalDb.createIssue({
+        repositoryId: testRepo.id,
+        userId: 'usr_patch_gate',
+        title: 'Gate verification test',
+        description: 'Gate check',
+        status: 'reproduced',
+      });
+
+      const baseVerification = {
+        baselineReproduced: true,
+        reproductionPassed: true,
+        existingTestsPassed: true,
+        reproductionAttempted: true,
+        regressionAttempted: true,
+        unavailable: false,
+        regressionsDetected: 0,
+        totalTests: 3,
+        passedTests: 3,
+        failedTests: 0,
+        skippedTests: 0,
+        verificationStatus: 'verified' as const,
+        details: 'Verified cleanly',
+      };
+
+      const emptyPatch = globalDb.createPatch({
+        issueId: issue.id,
+        repositoryId: testRepo.id,
+        sourceSnapshotHash: sourceHash,
+        candidateSnapshotHash: candidateHash,
+        plan: { targetFiles: [], summary: 'empty', operations: [] },
+        diff: '',
+        changedFiles: [],
+        status: 'approved',
+        approvalStatus: 'approved',
+        verification: baseVerification,
+        review: { approved: true, summary: 'ok', riskLevel: 'low', concerns: [] },
+        attempts: 1,
+      });
+
+      const unavailablePatch = globalDb.createPatch({
+        issueId: issue.id,
+        repositoryId: testRepo.id,
+        sourceSnapshotHash: sourceHash,
+        candidateSnapshotHash: candidateHash,
+        plan: { targetFiles: ['src/app.js'], summary: 'unavail', operations: [] },
+        diff: '+fixed',
+        changedFiles: ['src/app.js'],
+        status: 'approved',
+        approvalStatus: 'approved',
+        verification: { ...baseVerification, unavailable: true },
+        review: { approved: true, summary: 'ok', riskLevel: 'low', concerns: [] },
+        attempts: 1,
+      });
+
+      const missingEvidencePatch = globalDb.createPatch({
+        issueId: issue.id,
+        repositoryId: testRepo.id,
+        sourceSnapshotHash: sourceHash,
+        candidateSnapshotHash: candidateHash,
+        plan: { targetFiles: ['src/app.js'], summary: 'no-evidence', operations: [] },
+        diff: '+fixed',
+        changedFiles: ['src/app.js'],
+        status: 'approved',
+        approvalStatus: 'approved',
+        verification: { ...baseVerification, reproductionAttempted: false },
+        review: { approved: true, summary: 'ok', riskLevel: 'low', concerns: [] },
+        attempts: 1,
+      });
+
+      const unknownCountPatch = globalDb.createPatch({
+        issueId: issue.id,
+        repositoryId: testRepo.id,
+        sourceSnapshotHash: sourceHash,
+        candidateSnapshotHash: candidateHash,
+        plan: { targetFiles: ['src/app.js'], summary: 'unknown-counts', operations: [] },
+        diff: '+fixed',
+        changedFiles: ['src/app.js'],
+        status: 'approved',
+        approvalStatus: 'approved',
+        verification: { ...baseVerification, totalTests: null, passedTests: null, failedTests: null, verificationStatus: 'unverified' },
+        review: { approved: true, summary: 'ok', riskLevel: 'low', concerns: [] },
+        attempts: 1,
+      });
+
+      const zeroCountPatch = globalDb.createPatch({
+        issueId: issue.id,
+        repositoryId: testRepo.id,
+        sourceSnapshotHash: sourceHash,
+        candidateSnapshotHash: candidateHash,
+        plan: { targetFiles: ['src/app.js'], summary: 'zero-counts', operations: [] },
+        diff: '+fixed',
+        changedFiles: ['src/app.js'],
+        status: 'approved',
+        approvalStatus: 'approved',
+        verification: { ...baseVerification, totalTests: 0, passedTests: 0, failedTests: 0, verificationStatus: 'unverified' },
+        review: { approved: true, summary: 'ok', riskLevel: 'low', concerns: [] },
+        attempts: 1,
+      });
+
+      const noBaselinePatch = globalDb.createPatch({
+        issueId: issue.id,
+        repositoryId: testRepo.id,
+        sourceSnapshotHash: sourceHash,
+        candidateSnapshotHash: candidateHash,
+        plan: { targetFiles: ['src/app.js'], summary: 'no-baseline', operations: [] },
+        diff: '+fixed',
+        changedFiles: ['src/app.js'],
+        status: 'approved',
+        approvalStatus: 'approved',
+        verification: { ...baseVerification, baselineReproduced: false },
+        review: { approved: true, summary: 'ok', riskLevel: 'low', concerns: [] },
+        attempts: 1,
+      });
+
+      const failedTestsPatch = globalDb.createPatch({
+        issueId: issue.id,
+        repositoryId: testRepo.id,
+        sourceSnapshotHash: sourceHash,
+        candidateSnapshotHash: candidateHash,
+        plan: { targetFiles: ['src/app.js'], summary: 'failed-tests', operations: [] },
+        diff: '+fixed',
+        changedFiles: ['src/app.js'],
+        status: 'approved',
+        approvalStatus: 'approved',
+        verification: { ...baseVerification, existingTestsPassed: false, regressionsDetected: 1, failedTests: 1 },
+        review: { approved: true, summary: 'ok', riskLevel: 'low', concerns: [] },
+        attempts: 1,
+      });
+
+      const rejectedReviewPatch = globalDb.createPatch({
+        issueId: issue.id,
+        repositoryId: testRepo.id,
+        sourceSnapshotHash: sourceHash,
+        candidateSnapshotHash: candidateHash,
+        plan: { targetFiles: ['src/app.js'], summary: 'rejected-review', operations: [] },
+        diff: '+fixed',
+        changedFiles: ['src/app.js'],
+        status: 'approved',
+        approvalStatus: 'approved',
+        verification: baseVerification,
+        review: { approved: false, summary: 'Unsafe edit', riskLevel: 'high', concerns: ['Unsafe'] },
+        attempts: 1,
+      });
+
+      const validPatch = globalDb.createPatch({
+        issueId: issue.id,
+        repositoryId: testRepo.id,
+        sourceSnapshotHash: sourceHash,
+        candidateSnapshotHash: candidateHash,
+        plan: { targetFiles: ['src/app.js'], summary: 'valid fix', operations: [] },
+        diff: '-1\n+2',
+        changedFiles: ['src/app.js'],
+        status: 'approved',
+        approvalStatus: 'approved',
+        verification: baseVerification,
+        review: { approved: true, summary: 'Looks good', riskLevel: 'low', concerns: [] },
+        attempts: 1,
+      });
+
+      // Default policy blocks mutation
+      assert.throws(() => WorkspaceManager.applyApprovedPatchToSource(testRepo.id, validPatch.id), (e: any) => e.code === 'SOURCE_MUTATION_DISABLED');
+
+      ExecutionPolicy.setSourceMutationEnabledOverride(true);
+      assert.throws(
+        () => WorkspaceManager.applyApprovedPatchToSource(testRepo.id, validPatch.id, { requesterUserId: 'usr_wrong' }),
+        (e: any) => e.code === 'FORBIDDEN_REPOSITORY'
+      );
+      assert.throws(() => WorkspaceManager.applyApprovedPatchToSource(testRepo.id, emptyPatch.id), (e: any) => e.code === 'EMPTY_PATCH');
+      assert.throws(() => WorkspaceManager.applyApprovedPatchToSource(testRepo.id, unavailablePatch.id), (e: any) => e.code === 'MISSING_EXECUTION_EVIDENCE');
+      assert.throws(() => WorkspaceManager.applyApprovedPatchToSource(testRepo.id, missingEvidencePatch.id), (e: any) => e.code === 'MISSING_EXECUTION_EVIDENCE');
+      assert.throws(() => WorkspaceManager.applyApprovedPatchToSource(testRepo.id, unknownCountPatch.id), (e: any) => e.code === 'MISSING_EXECUTION_EVIDENCE');
+      assert.throws(() => WorkspaceManager.applyApprovedPatchToSource(testRepo.id, zeroCountPatch.id), (e: any) => e.code === 'MISSING_EXECUTION_EVIDENCE');
+      assert.throws(() => WorkspaceManager.applyApprovedPatchToSource(testRepo.id, noBaselinePatch.id), (e: any) => e.code === 'BASELINE_NOT_REPRODUCED');
+      assert.throws(() => WorkspaceManager.applyApprovedPatchToSource(testRepo.id, failedTestsPatch.id), (e: any) => e.code === 'FAILED_TESTS');
+      assert.throws(() => WorkspaceManager.applyApprovedPatchToSource(testRepo.id, rejectedReviewPatch.id), (e: any) => e.code === 'REVIEW_REJECTED');
+
+      // Also verify runRegressionCheckerAgent sets unverified & null/0 for non-countable or zero-test outputs
+      ExecutionPolicy.setMockTestRunnerAdapter(async () => ({
+        attempted: true,
+        success: true,
+        command: 'npm test',
+        stdout: 'Tests finished without numeric counts.',
+        stderr: '',
+        exitCode: 0,
+        executionTimeMs: 5,
+      }));
+      const unknownRegRes = await runRegressionCheckerAgent(testRepo, 'npm test', 'req_unknown');
+      assert.strictEqual(unknownRegRes.totalTests, null);
+      assert.strictEqual(unknownRegRes.verificationStatus, 'unverified');
+      assert.strictEqual(unknownRegRes.success, false);
+
+      ExecutionPolicy.setMockTestRunnerAdapter(async () => ({
+        attempted: true,
+        success: true,
+        command: 'npm test',
+        stdout: '# tests 0\n# pass 0\n# fail 0',
+        stderr: '',
+        exitCode: 0,
+        executionTimeMs: 5,
+      }));
+      const zeroRegRes = await runRegressionCheckerAgent(testRepo, 'npm test', 'req_zero');
+      assert.strictEqual(zeroRegRes.totalTests, 0);
+      assert.strictEqual(zeroRegRes.verificationStatus, 'unverified');
+      assert.strictEqual(zeroRegRes.success, false);
+      ExecutionPolicy.setMockTestRunnerAdapter(null);
+
+      // Mutate candidate workspace -> stale candidate hash rejection
+      fs.writeFileSync(path.join(wsRoot, 'src', 'app.js'), 'module.exports = () => 999;\n', 'utf8');
+      assert.throws(() => WorkspaceManager.applyApprovedPatchToSource(testRepo.id, validPatch.id), (e: any) => e.code === 'SNAPSHOT_CONFLICT');
+      // Restore candidate file, mutate source file -> stale source hash rejection
+      fs.writeFileSync(path.join(wsRoot, 'src', 'app.js'), 'module.exports = () => 2;\n', 'utf8');
+      fs.writeFileSync(path.join(srcRoot, 'src', 'app.js'), 'module.exports = () => 42;\n', 'utf8');
+      assert.throws(() => WorkspaceManager.applyApprovedPatchToSource(testRepo.id, validPatch.id), (e: any) => e.code === 'SNAPSHOT_CONFLICT');
+
+      // Restore matching source file -> apply succeeds cleanly
+      fs.writeFileSync(path.join(srcRoot, 'src', 'app.js'), 'module.exports = () => 1;\n', 'utf8');
+      const applied = WorkspaceManager.applyApprovedPatchToSource(testRepo.id, validPatch.id);
+      assert.strictEqual(applied.success, true);
+      assert.deepStrictEqual(applied.changedFiles, ['src/app.js']);
+      assert.strictEqual(fs.readFileSync(path.join(srcRoot, 'src', 'app.js'), 'utf8'), 'module.exports = () => 2;\n');
+
+      // 12. ATOMIC-ROLLBACK: Partial multi-file patch failure must roll back ALL source edits cleanly
+      fs.writeFileSync(path.join(srcRoot, 'src', 'a.js'), 'origA = 1;\n', 'utf8');
+      fs.writeFileSync(path.join(srcRoot, 'src', 'b.js'), 'origB = 1;\n', 'utf8');
+      fs.writeFileSync(path.join(wsRoot, 'src', 'a.js'), 'patchedA = 2;\n', 'utf8');
+      fs.writeFileSync(path.join(wsRoot, 'src', 'b.js'), 'patchedB = 2;\n', 'utf8');
+      const multiSrcHash = WorkspaceManager.computeSnapshotHash(srcRoot, ['src/a.js', 'src/b.js']);
+      const multiCandHash = WorkspaceManager.computeSnapshotHash(wsRoot, ['src/a.js', 'src/b.js']);
+      const atomicPatch = globalDb.createPatch({
+        issueId: issue.id,
+        repositoryId: testRepo.id,
+        sourceSnapshotHash: multiSrcHash,
+        candidateSnapshotHash: multiCandHash,
+        plan: { targetFiles: ['src/a.js', 'src/b.js'], summary: 'multi-file atomic', operations: [] },
+        diff: '-origA\n+patchedA\n-origB\n+patchedB',
+        changedFiles: ['src/a.js', 'src/b.js'],
+        status: 'approved',
+        approvalStatus: 'approved',
+        verification: baseVerification,
+        review: { approved: true, summary: 'Looks good', riskLevel: 'low', concerns: [] },
+        attempts: 1,
+      });
+
+      assert.throws(
+        () =>
+          WorkspaceManager.applyApprovedPatchToSource(testRepo.id, atomicPatch.id, {
+            requesterUserId: 'usr_patch_gate',
+            __beforeRenameHook: (relFile) => {
+              if (relFile === 'src/b.js') {
+                throw new Error('Simulated disk write failure mid-patch');
+              }
+            },
+          }),
+        /Simulated disk write failure mid-patch/
+      );
+      assert.strictEqual(fs.readFileSync(path.join(srcRoot, 'src', 'a.js'), 'utf8'), 'origA = 1;\n', 'First file must be rolled back completely on mid-patch failure');
+      assert.strictEqual(fs.readFileSync(path.join(srcRoot, 'src', 'b.js'), 'utf8'), 'origB = 1;\n', 'Second file must remain unchanged on failure');
+      const leftoverTemps = fs.readdirSync(path.join(srcRoot, 'src')).filter((f) => f.includes('.devfix_tmp_'));
+      assert.strictEqual(leftoverTemps.length, 0, 'No orphaned temp files may remain after rollback');
+    } finally {
+      ExecutionPolicy.resetTestOverrides();
+      globalDb.deleteRepository(testRepo.id);
+    }
   } finally {
     ExecutionPolicy.resetTestOverrides();
     resetQuotaCircuitBreaker();

@@ -42,8 +42,8 @@ export async function executeSearchProject(args: SearchProjectArgs): Promise<Sea
   }
 
   const resolvedRoot = path.resolve(workspacePath);
-  if (!fs.existsSync(resolvedRoot)) {
-    throw new Error(`Workspace path does not exist: ${workspacePath}`);
+  if (!fs.existsSync(resolvedRoot) || fs.lstatSync(resolvedRoot).isSymbolicLink() || !fs.statSync(resolvedRoot).isDirectory()) {
+    throw new Error(`Workspace path does not exist or is invalid: ${workspacePath}`);
   }
 
   const matches: ProjectSearchMatch[] = [];
@@ -55,6 +55,7 @@ export async function executeSearchProject(args: SearchProjectArgs): Promise<Sea
 
     for (const entry of entries) {
       if (matches.length >= 30) break;
+      if (entry.isSymbolicLink()) continue;
       const fullPath = path.join(currentDir, entry.name);
       const relPath = path.relative(resolvedRoot, fullPath);
 
@@ -63,7 +64,14 @@ export async function executeSearchProject(args: SearchProjectArgs): Promise<Sea
           searchDir(fullPath);
         }
       } else if (entry.isFile()) {
-        if (IGNORED_FILES.has(entry.name) || entry.name.endsWith('.pt') || entry.name.endsWith('.png')) {
+        if (
+          IGNORED_FILES.has(entry.name) ||
+          entry.name.startsWith('.env') ||
+          entry.name.endsWith('.pt') ||
+          entry.name.endsWith('.png') ||
+          entry.name.endsWith('.pem') ||
+          entry.name.endsWith('.key')
+        ) {
           continue;
         }
 

@@ -44,6 +44,7 @@ export const ProductionDashboardPage: React.FC = () => {
   const [traces, setTraces] = useState<any[]>([]);
   const [adminAccessMessage, setAdminAccessMessage] = useState<string | null>(null);
   const [isLoading, setIsLoading] = useState(true);
+  const [depsError, setDepsError] = useState<string | null>(null);
   const [isDemoRunning, setIsDemoRunning] = useState(false);
   const [demoResult, setDemoResult] = useState<any>(null);
 
@@ -57,13 +58,18 @@ export const ProductionDashboardPage: React.FC = () => {
       };
 
       const depsRes = await safeFetchJson('/api/health/dependencies');
-      if (depsRes.ok && depsRes.body) {
+      if (depsRes.body) {
         setDependencies(depsRes.body);
+        setDepsError(depsRes.ok ? null : `Backend health check returned HTTP ${depsRes.status}`);
+      } else {
+        setDependencies(null);
+        setDepsError(`Unable to inspect backend health (${depsRes.status})`);
       }
 
       if (!isAuthenticated) {
         setMetrics(null);
         setTraces([]);
+        setDemoResult(null);
         setAdminAccessMessage('Sign in with an administrator account to view live admin telemetry, traces, and CI/CD metrics.');
         return;
       }
@@ -74,6 +80,8 @@ export const ProductionDashboardPage: React.FC = () => {
       ]);
 
       if (metricsRes.status === 401 || metricsRes.status === 403 || tracesRes.status === 401 || tracesRes.status === 403) {
+        setMetrics(null);
+        setTraces([]);
         setAdminAccessMessage(
           metricsRes.body?.error?.message ||
             'Administrator role required to view /api/admin metrics and distributed traces.'
@@ -89,7 +97,7 @@ export const ProductionDashboardPage: React.FC = () => {
         setTraces(tracesRes.body.data);
       }
     } catch (err: any) {
-      console.info('[Production Dashboard]: Metrics update notice:', err?.message || err);
+      setDepsError(err?.message || 'Unable to connect to telemetry endpoints.');
     } finally {
       setIsLoading(false);
     }
@@ -105,6 +113,7 @@ export const ProductionDashboardPage: React.FC = () => {
   }, [isAuthenticated, isAdmin]);
 
   const handleRunE2eDemo = async () => {
+    if (isDemoRunning) return;
     setIsDemoRunning(true);
     setDemoResult(null);
     try {
@@ -136,12 +145,17 @@ export const ProductionDashboardPage: React.FC = () => {
     return `${mins}m ${seconds % 60}s`;
   };
 
+  const hostExecEnabled = Boolean(dependencies?.capabilities?.hostExecutionEnabled);
+  const geminiConfigured = Boolean(dependencies?.capabilities?.geminiConfigured ?? dependencies?.modelRouter?.geminiConfigured);
+  const apiHealthy = dependencies?.status === 'ok';
+  const dbStatus = dependencies?.dependencies?.database;
+
   return (
-    <div className="max-w-7xl mx-auto px-4 py-8 space-y-8 animate-fadeIn font-sans">
+    <div className="max-w-7xl mx-auto px-4 py-8 space-y-8 animate-fadeIn font-sans overflow-x-hidden">
       {/* Header Banner */}
       <div className="bg-gradient-to-r from-[#11192e] via-[#141b30] to-[#0f1424] border border-cyan-900/40 rounded-3xl p-6 sm:p-8 shadow-2xl relative overflow-hidden">
         <div className="flex flex-col lg:flex-row items-start lg:items-center justify-between gap-6 relative z-10">
-          <div className="space-y-3 max-w-3xl">
+          <div className="space-y-3 max-w-3xl min-w-0">
             <div className="inline-flex items-center gap-2 px-3 py-1 rounded-full bg-cyan-950/80 border border-cyan-500/40 text-cyan-300 text-xs font-mono font-semibold tracking-wide">
               <ShieldCheck className="w-3.5 h-3.5" />
               Production Engineering &amp; Observability Platform
@@ -166,45 +180,51 @@ export const ProductionDashboardPage: React.FC = () => {
           </div>
         </div>
 
+        {depsError && (
+          <div className="mt-4 bg-rose-950/50 border border-rose-800 rounded-xl px-4 py-2.5 text-xs font-mono text-rose-200">
+            {depsError}
+          </div>
+        )}
+
         {/* System Health Indicators (Public Health Dependency Status) */}
         <div className="grid grid-cols-2 sm:grid-cols-5 gap-3 mt-6 pt-6 border-t border-slate-800">
-          <div className="bg-[#0b0f17]/90 p-3 rounded-xl border border-slate-800 text-xs font-mono">
+          <div className="bg-[#0b0f17]/90 p-3 rounded-xl border border-slate-800 text-xs font-mono min-w-0">
             <span className="text-slate-400 block text-[10px] uppercase">API Gateway</span>
-            <span className="text-emerald-400 font-bold flex items-center gap-1.5 mt-1">
-              <span className="w-2 h-2 rounded-full bg-emerald-400"></span>
-              {dependencies?.status === 'ok' ? 'HEALTHY' : 'CHECKING'}
+            <span className={`${apiHealthy ? 'text-emerald-400' : dependencies ? 'text-rose-400' : 'text-slate-400'} font-bold flex items-center gap-1.5 mt-1`}>
+              <span className={`w-2 h-2 rounded-full ${apiHealthy ? 'bg-emerald-400' : dependencies ? 'bg-rose-400' : 'bg-slate-500'}`}></span>
+              {apiHealthy ? 'HEALTHY' : dependencies ? 'DEGRADED' : 'CHECKING'}
             </span>
           </div>
 
-          <div className="bg-[#0b0f17]/90 p-3 rounded-xl border border-slate-800 text-xs font-mono">
+          <div className="bg-[#0b0f17]/90 p-3 rounded-xl border border-slate-800 text-xs font-mono min-w-0">
             <span className="text-slate-400 block text-[10px] uppercase">Database Store</span>
-            <span className={`${dependencies?.dependencies?.database === 'healthy' ? 'text-emerald-400' : 'text-amber-400'} font-bold flex items-center gap-1.5 mt-1`}>
-              <span className={`w-2 h-2 rounded-full ${dependencies?.dependencies?.database === 'healthy' ? 'bg-emerald-400' : 'bg-amber-400'}`}></span>
-              {dependencies?.dependencies?.database?.toUpperCase() || 'CHECKING'}
+            <span className={`${dbStatus === 'healthy' ? 'text-emerald-400' : dbStatus ? 'text-rose-400' : 'text-amber-400'} font-bold flex items-center gap-1.5 mt-1`}>
+              <span className={`w-2 h-2 rounded-full ${dbStatus === 'healthy' ? 'bg-emerald-400' : dbStatus ? 'bg-rose-400' : 'bg-amber-400'}`}></span>
+              {dbStatus?.toUpperCase() || 'CHECKING'}
             </span>
           </div>
 
-          <div className="bg-[#0b0f17]/90 p-3 rounded-xl border border-slate-800 text-xs font-mono">
+          <div className="bg-[#0b0f17]/90 p-3 rounded-xl border border-slate-800 text-xs font-mono min-w-0">
             <span className="text-slate-400 block text-[10px] uppercase">Host Execution Gate</span>
-            <span className={`${dependencies?.dependencies?.hostExecutionEnabled ? 'text-amber-300' : 'text-slate-300'} font-bold flex items-center gap-1.5 mt-1`}>
-              <span className={`w-2 h-2 rounded-full ${dependencies?.dependencies?.hostExecutionEnabled ? 'bg-amber-400' : 'bg-cyan-400'}`}></span>
-              {dependencies?.dependencies?.hostExecutionEnabled ? 'ENABLED (OPT-IN)' : 'DISABLED (SAFE)'}
+            <span className={`${hostExecEnabled ? 'text-amber-300' : 'text-slate-300'} font-bold flex items-center gap-1.5 mt-1`}>
+              <span className={`w-2 h-2 rounded-full ${hostExecEnabled ? 'bg-amber-400' : 'bg-cyan-400'}`}></span>
+              {hostExecEnabled ? 'ENABLED (OPT-IN)' : 'DISABLED (SAFE)'}
             </span>
           </div>
 
-          <div className="bg-[#0b0f17]/90 p-3 rounded-xl border border-slate-800 text-xs font-mono">
+          <div className="bg-[#0b0f17]/90 p-3 rounded-xl border border-slate-800 text-xs font-mono min-w-0">
             <span className="text-slate-400 block text-[10px] uppercase">Transformer Lab</span>
-            <span className="text-purple-300 font-bold flex items-center gap-1.5 mt-1">
-              <span className="w-2 h-2 rounded-full bg-purple-400"></span>
-              {dependencies?.dependencies?.transformer?.toUpperCase() || 'BRIDGE READY'}
+            <span className="text-purple-300 font-bold flex items-center gap-1.5 mt-1 truncate">
+              <span className="w-2 h-2 rounded-full bg-purple-400 shrink-0"></span>
+              <span className="truncate">{dependencies?.dependencies?.transformer?.toUpperCase() || 'CHECKING'}</span>
             </span>
           </div>
 
-          <div className="bg-[#0b0f17]/90 p-3 rounded-xl border border-slate-800 text-xs font-mono col-span-2 sm:col-span-1">
+          <div className="bg-[#0b0f17]/90 p-3 rounded-xl border border-slate-800 text-xs font-mono col-span-2 sm:col-span-1 min-w-0">
             <span className="text-slate-400 block text-[10px] uppercase">Analysis Engine</span>
             <span className="text-cyan-300 font-bold flex items-center gap-1.5 mt-1 truncate">
-              <span className="w-2 h-2 rounded-full bg-cyan-400"></span>
-              {dependencies?.modelRouter?.geminiConfigured ? 'GEMINI + STATIC' : 'STATIC ANALYSIS'}
+              <span className="w-2 h-2 rounded-full bg-cyan-400 shrink-0"></span>
+              <span className="truncate">{dependencies ? (geminiConfigured ? 'GEMINI + STATIC' : 'STATIC ANALYSIS') : 'CHECKING'}</span>
             </span>
           </div>
         </div>

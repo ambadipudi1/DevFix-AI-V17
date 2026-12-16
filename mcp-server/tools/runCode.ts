@@ -21,7 +21,10 @@ export const runCodeDefinition: MCPToolDefinition = {
   },
 };
 
-export async function executeRunCode(args: RunCodeArgs): Promise<RunCodeResult> {
+export async function executeRunCode(
+  args: RunCodeArgs,
+  context?: { signal?: AbortSignal }
+): Promise<RunCodeResult> {
   const { language, code } = args;
 
   if (!language || typeof language !== 'string') {
@@ -50,7 +53,7 @@ export async function executeRunCode(args: RunCodeArgs): Promise<RunCodeResult> 
     };
   }
 
-  const raw = await codeExecutionTool.executeCode(code, language);
+  const raw = await codeExecutionTool.executeCode(code, language, context?.signal);
 
   return {
     attempted: Boolean(raw.attempted),

@@ -14,6 +14,8 @@ import {
   X,
 } from 'lucide-react';
 import { authClient, useAuthSession } from '../services/authClient';
+import { mcpClient } from '../services/mcpClient';
+import { storageService } from '../services/storage';
 
 interface HeaderProps {
   activeTab:
@@ -76,8 +78,8 @@ export const Header: React.FC<HeaderProps> = ({
 
   return (
     <>
-      <header className="border-b border-slate-800/80 bg-[#0d121f]/90 backdrop-blur-md sticky top-0 z-40">
-        <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 h-16 flex items-center justify-between gap-2">
+      <header className="border-b border-slate-800/80 bg-[#0d121f]/90 backdrop-blur-md sticky top-0 z-40 w-full overflow-x-hidden">
+        <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 h-16 flex items-center justify-between gap-2 min-w-0">
           {/* Logo and Stage Badge */}
           <div className="flex items-center gap-3 shrink-0">
             <div
@@ -105,7 +107,7 @@ export const Header: React.FC<HeaderProps> = ({
           </div>
 
           {/* Navigation Tabs + Account Control */}
-          <div className="flex items-center gap-2 overflow-x-auto">
+          <div className="flex items-center gap-2 overflow-x-auto min-w-0">
             <nav className="flex items-center gap-1 sm:gap-1.5">
               <button
                 type="button"
@@ -217,7 +219,11 @@ export const Header: React.FC<HeaderProps> = ({
                   </span>
                   <button
                     type="button"
-                    onClick={() => authClient.logout()}
+                    onClick={async () => {
+                      storageService.clearHistory(user.id);
+                      mcpClient.clearClientActivity();
+                      await authClient.logout();
+                    }}
                     className="flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-mono bg-slate-800 hover:bg-slate-700 text-slate-300 border border-slate-700 transition"
                     title="Sign Out"
                   >

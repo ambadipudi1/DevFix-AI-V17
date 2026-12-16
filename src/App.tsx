@@ -1,8 +1,10 @@
-import React, { useState, useEffect, Suspense, lazy } from 'react';
+import React, { useState, useEffect, useRef, Suspense, lazy } from 'react';
 import { Header } from './components/Header';
 import { DebugPage } from './pages/DebugPage';
 import { DebugSession } from './types';
 import { storageService } from './services/storage';
+import { useAuthSession } from './services/authClient';
+import { mcpClient } from './services/mcpClient';
 
 const HistoryPage = lazy(() =>
   import('./pages/HistoryPage').then((m) => ({ default: m.HistoryPage }))
@@ -30,6 +32,7 @@ const PredictiveDashboardPage = lazy(() =>
 );
 
 export default function App() {
+  const { user, isAuthenticated } = useAuthSession();
   const [activeTab, setActiveTab] = useState<
     | 'debug'
     | 'repository'
@@ -41,10 +44,11 @@ export default function App() {
   >('debug');
   const [selectedSession, setSelectedSession] = useState<DebugSession | null>(null);
   const [historyCount, setHistoryCount] = useState<number>(0);
+  const prevUserIdRef = useRef<string | null>(null);
 
-  const refreshHistoryCount = () => {
-    const sessions = storageService.getSessions();
-    setHistoryCount(sessions.length);
+  const refreshHistoryCount = async () => {
+    const result = await storageService.fetchMergedHistory();
+    setHistoryCount(result.sessions.length);
   };
 
   useEffect(() => {
@@ -70,6 +74,17 @@ export default function App() {
     }
   }, []);
 
+  useEffect(() => {
+    const currentUserId = isAuthenticated && user ? user.id : null;
+    if (prevUserIdRef.current !== currentUserId) {
+      // Clear previous user's open session and client-side MCP logs when switching accounts or logging out
+      setSelectedSession(null);
+      mcpClient.clearClientActivity();
+      prevUserIdRef.current = currentUserId;
+    }
+    refreshHistoryCount();
+  }, [isAuthenticated, user?.id]);
+
   const handleTabChange = (
     tab:
       | 'debug'
@@ -91,14 +106,14 @@ export default function App() {
   };
 
   return (
-    <div className="min-h-screen bg-[#0b0f17] text-slate-100 flex flex-col font-sans selection:bg-cyan-500/25 selection:text-cyan-200">
+    <div className="min-h-screen bg-[#0b0f17] text-slate-100 flex flex-col font-sans overflow-x-hidden selection:bg-cyan-500/25 selection:text-cyan-200">
       <Header
         activeTab={activeTab}
         setActiveTab={handleTabChange}
         historyCount={historyCount}
       />
 
-      <main className="flex-1">
+      <main className="flex-1 min-w-0">
         <Suspense
           fallback={
             <div className="max-w-7xl mx-auto px-4 py-16 text-center font-mono text-xs text-slate-400">
@@ -109,7 +124,9 @@ export default function App() {
           {activeTab === 'debug' && (
             <DebugPage
               initialSession={selectedSession}
-              onSessionSaved={refreshHistoryCount}
+              onSessionSaved={() => {
+                void refreshHistoryCount();
+              }}
             />
           )}
 
@@ -124,7 +141,9 @@ export default function App() {
           {activeTab === 'history' && (
             <HistoryPage
               onOpenSession={handleOpenSession}
-              onRefreshCount={refreshHistoryCount}
+              onRefreshCount={() => {
+                void refreshHistoryCount();
+              }}
             />
           )}
 
@@ -144,7 +163,7 @@ export default function App() {
             Snippet Debugger &bull; Repository Analysis &bull; Risk Intelligence &bull; Offline-First Static Engine
           </div>
 
-          <div className="flex items-center gap-3">
+          <div className="flex flex-wrap items-center justify-center gap-3">
             <button
               onClick={() => handleTabChange('predictive')}
               className="text-indigo-400 hover:text-indigo-300 transition-colors"

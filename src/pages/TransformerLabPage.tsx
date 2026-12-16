@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import {
   Cpu,
   Layers,
@@ -15,6 +15,7 @@ import {
   TrendingDown,
   Terminal,
   Grid,
+  AlertTriangle,
 } from 'lucide-react';
 import {
   transformerClient,
@@ -30,6 +31,7 @@ export const TransformerLabPage: React.FC = () => {
   const [activeTab, setActiveTab] = useState<TabType>('overview');
   const [status, setStatus] = useState<TransformerStatusResponse | null>(null);
   const [loadingStatus, setLoadingStatus] = useState(true);
+  const [labError, setLabError] = useState<string | null>(null);
 
   // Model Config Simulator State
   const [simDModel, setSimDModel] = useState<number>(128);
@@ -67,10 +69,14 @@ export const TransformerLabPage: React.FC = () => {
   const [trainError, setTrainError] = useState<string | null>(null);
   const [trainProgress, setTrainProgress] = useState<{ epoch: number; total_epochs: number; train_loss: number; val_loss: number } | null>(null);
   const [trainHistory, setTrainHistory] = useState<{ epochs: number[]; train_loss: number[]; val_loss: number[] } | null>(null);
+  const trainAbortRef = useRef<AbortController | null>(null);
 
   // Load Status on Mount
   useEffect(() => {
     loadStatus();
+    return () => {
+      trainAbortRef.current?.abort();
+    };
   }, []);
 
   const loadStatus = async () => {
@@ -119,10 +125,11 @@ export const TransformerLabPage: React.FC = () => {
   const handleTokenize = async () => {
     try {
       setLoadingTokenize(true);
+      setLabError(null);
       const res = await transformerClient.tokenize(tokenInput);
       setTokenizeData(res);
-    } catch (err) {
-      console.error('Tokenize error:', err);
+    } catch (err: any) {
+      setLabError(err?.message || 'Tokenization failed.');
     } finally {
       setLoadingTokenize(false);
     }
@@ -131,10 +138,11 @@ export const TransformerLabPage: React.FC = () => {
   const loadPositional = async () => {
     try {
       setLoadingPos(true);
+      setLabError(null);
       const res = await transformerClient.getPositionalMatrix(16, 32);
       setPosMatrix(res.matrix);
-    } catch (err) {
-      console.error('Positional error:', err);
+    } catch (err: any) {
+      setLabError(err?.message || 'Failed to load positional matrix.');
     } finally {
       setLoadingPos(false);
     }
@@ -143,12 +151,13 @@ export const TransformerLabPage: React.FC = () => {
   const handleComputeAttention = async () => {
     try {
       setLoadingAttn(true);
+      setLabError(null);
       const res = await transformerClient.getAttentionMaps(attnInput);
       setAttnResult(res);
       setSelectedLayer(1);
       setSelectedHead(1);
-    } catch (err) {
-      console.error('Attention error:', err);
+    } catch (err: any) {
+      setLabError(err?.message || 'Failed to compute attention maps.');
     } finally {
       setLoadingAttn(false);
     }
@@ -157,16 +166,29 @@ export const TransformerLabPage: React.FC = () => {
   const handleGenerate = async () => {
     try {
       setIsGenerating(true);
+      setLabError(null);
       const res = await transformerClient.generate(genPrompt, genTokens, genTemp);
       setGenResult(res);
-    } catch (err) {
-      console.error('Generation error:', err);
+    } catch (err: any) {
+      setLabError(err?.message || 'Text generation failed.');
     } finally {
       setIsGenerating(false);
     }
   };
 
+  const handleCancelTraining = () => {
+    trainAbortRef.current?.abort();
+    trainAbortRef.current = null;
+    setIsTraining(false);
+    setTrainError('Training stream cancelled by user.');
+  };
+
   const handleStartTraining = async () => {
+    if (isTraining) return;
+    trainAbortRef.current?.abort();
+    const controller = new AbortController();
+    trainAbortRef.current = controller;
+
     try {
       setIsTraining(true);
       setTrainError(null);
@@ -191,11 +213,13 @@ export const TransformerLabPage: React.FC = () => {
           localHistory.train_loss.push(progress.train_loss);
           localHistory.val_loss.push(progress.val_loss);
           setTrainHistory({ ...localHistory });
-        }
+        },
+        controller.signal
       );
 
       await loadStatus();
     } catch (err: any) {
+      if (err?.name === 'AbortError') return;
       setTrainError(err?.message || 'Training failed.');
     } finally {
       setIsTraining(false);
@@ -219,7 +243,22 @@ export const TransformerLabPage: React.FC = () => {
   const currentParams = calcParameters(vocabCount, simDModel, simLayers);
 
   return (
-    <div className="max-w-7xl mx-auto px-4 py-8 space-y-8">
+    <div className="max-w-7xl mx-auto px-4 py-8 space-y-8 overflow-x-hidden">
+      {labError && (
+        <div className="bg-rose-950/50 border border-rose-800 rounded-2xl p-4 flex items-center justify-between gap-3 text-xs font-mono text-rose-200">
+          <div className="flex items-center gap-2 min-w-0">
+            <AlertTriangle className="w-4 h-4 text-rose-400 shrink-0" />
+            <span className="break-words">{labError}</span>
+          </div>
+          <button
+            type="button"
+            onClick={() => setLabError(null)}
+            className="text-rose-300 hover:text-white px-2 py-0.5 rounded bg-rose-900/50 shrink-0"
+          >
+            Dismiss
+          </button>
+        </div>
+      )}
       {/* Header Banner */}
       <div className="bg-gradient-to-r from-[#11192e] via-[#161f38] to-[#121626] border border-cyan-900/40 rounded-3xl p-6 sm:p-8 shadow-2xl relative overflow-hidden">
         <div className="absolute top-0 right-0 w-96 h-96 bg-cyan-500/10 rounded-full blur-3xl pointer-events-none"></div>
@@ -1135,7 +1174,7 @@ export const TransformerLabPage: React.FC = () => {
               </div>
 
               {/* Trigger Live Training */}
-              <div className="flex items-center gap-3">
+              <div className="flex flex-wrap items-center gap-3">
                 <select
                   value={trainingEpochs}
                   onChange={(e) => setTrainingEpochs(parseInt(e.target.value, 10))}
@@ -1147,6 +1186,16 @@ export const TransformerLabPage: React.FC = () => {
                   <option value={20}>20 Epochs</option>
                   <option value={25}>25 Epochs</option>
                 </select>
+
+                {isTraining && (
+                  <button
+                    type="button"
+                    onClick={handleCancelTraining}
+                    className="px-4 py-2 bg-rose-950/80 hover:bg-rose-900 text-rose-200 border border-rose-700/60 font-bold rounded-xl text-xs font-mono transition-all"
+                  >
+                    Cancel Training
+                  </button>
+                )}
 
                 <button
                   type="button"

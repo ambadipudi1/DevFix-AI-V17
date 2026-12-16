@@ -22,7 +22,17 @@ export interface DebugPipelineInput {
   testExecution?: boolean;
   preferredModel?: string;
   requestId?: string;
+  userId?: string;
   onProgress?: (event: ManagerProgressEvent) => void;
+  signal?: AbortSignal;
+}
+
+function throwIfAborted(signal?: AbortSignal) {
+  if (signal?.aborted) {
+    const err = new Error('Debugging request cancelled by client.');
+    err.name = 'AbortError';
+    throw err;
+  }
 }
 
 function getGeminiClient(): GoogleGenAI {
@@ -44,11 +54,16 @@ async function runDeterministicPipeline(
   code: string,
   description: string | undefined,
   testExecution: boolean,
-  onProgress?: (event: ManagerProgressEvent) => void
+  requestId: string,
+  userId?: string,
+  onProgress?: (event: ManagerProgressEvent) => void,
+  signal?: AbortSignal
 ): Promise<Omit<DebuggingResult, 'modelTarget' | 'engineUsed' | 'routingReason' | 'unsupportedPreference' | 'elapsedMs'>> {
+  throwIfAborted(signal);
   const ts = () =>
     new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
   const toolsUsed = new Set<string>();
+  const trace = { requestId, userId, signal };
 
   const timeline: AgentStep[] = [
     { id: '1', agent: 'Manager', status: 'Working', timestamp: ts(), summary: 'Orchestrating static pipeline' },
@@ -75,12 +90,13 @@ async function runDeterministicPipeline(
       onProgress?.({
         step: { ...step },
         timeline: [...timeline],
-        mcpActivity: mcpClient.getActivityLog(),
+        mcpActivity: mcpClient.getActivityLog({ requestId }),
       });
     }
   };
 
   // Stage 1: Analyzer
+  throwIfAborted(signal);
   emit('Analyzer', 'Working', `Running limited heuristic static scan for ${language}`);
   const staticOut = StaticAnalyzerFallback.analyze(language, code, description);
 
@@ -106,6 +122,7 @@ async function runDeterministicPipeline(
   );
 
   // Stage 2: Fixer
+  throwIfAborted(signal);
   emit('Fixer', 'Working', 'Evaluating minimal deterministic edits');
   const changed = staticOut.correctedCode !== code;
   const fix: FixResult = {
@@ -127,8 +144,10 @@ async function runDeterministicPipeline(
   // Stage 3: Tester
   let test: TestResult;
   if (testExecution) {
+    throwIfAborted(signal);
     emit('Tester', 'Working', 'Checking candidate via MCP execution policy');
-    test = await runTesterAgent(fix.correctedCode, language, 1, toolsUsed);
+    test = await runTesterAgent(fix.correctedCode, language, 1, toolsUsed, trace);
+    throwIfAborted(signal);
     const testerLabel = test.unavailable
       ? 'Unavailable (Host execution disabled)'
       : !test.attempted
@@ -157,10 +176,13 @@ async function runDeterministicPipeline(
   }
 
   // Stage 4: Reviewer
+  throwIfAborted(signal);
   emit('Reviewer', 'Working', 'Evaluating evidence and candidate disposition');
   const review = evaluateCandidateReview(code, analysis, fix, test);
   const reviewLabel = review.approved
     ? 'Candidate APPROVED (Smoke Verified)'
+    : review.verificationStatus === 'no_candidate'
+    ? 'NO CANDIDATE PATCH'
     : review.disposition === 'unverified'
     ? 'Candidate UNVERIFIED'
     : 'Candidate REJECTED';
@@ -176,6 +198,7 @@ async function runDeterministicPipeline(
   return {
     language,
     status: staticOut.status,
+    verificationStatus: review.verificationStatus || 'unverified',
     summary: `${analysis.summary} ${review.summary}`.trim(),
     errorTypes: analysis.errorTypes,
     problems: analysis.problems,
@@ -202,7 +225,7 @@ async function runDeterministicPipeline(
     review,
     attempts: 1,
     agentTimeline: timeline,
-    mcpActivity: mcpClient.getActivityLog(),
+    mcpActivity: mcpClient.getActivityLog({ requestId }),
     mcpToolsUsed: Array.from(toolsUsed),
     mcpStatus: 'Connected',
   };
@@ -213,8 +236,9 @@ async function runDeterministicPipeline(
  * POST /api/devfix/debug-stream (SSE) and POST /api/devfix/debug (JSON).
  */
 export async function runDebugPipeline(input: DebugPipelineInput): Promise<DebuggingResult> {
+  throwIfAborted(input.signal);
   const startTime = Date.now();
-  const requestId = input.requestId || `debug_${Date.now()}`;
+  const requestId = input.requestId || `debug_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
   const language = input.language || 'Python';
   const testExecution = input.testExecution !== false;
 
@@ -233,9 +257,15 @@ export async function runDebugPipeline(input: DebugPipelineInput): Promise<Debug
         input.code,
         input.description,
         testExecution,
-        input.onProgress
+        input.onProgress,
+        requestId,
+        input.userId,
+        input.signal
       );
     } catch (err: any) {
+      if (err?.name === 'AbortError' || input.signal?.aborted) {
+        throw err;
+      }
       logger.warn(
         'debug_pipeline_gemini_fallback',
         requestId,
@@ -254,7 +284,10 @@ export async function runDebugPipeline(input: DebugPipelineInput): Promise<Debug
       input.code,
       input.description,
       testExecution,
-      input.onProgress
+      requestId,
+      input.userId,
+      input.onProgress,
+      input.signal
     );
   }
 

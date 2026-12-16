@@ -33,6 +33,9 @@ export interface UserRecord {
   createdAt: string;
 }
 
+export type VerificationStatus = 'no_candidate' | 'unverified' | 'failed' | 'verified' | 'cancelled';
+export type ApprovalStatus = 'pending' | 'approved' | 'rejected' | 'applied';
+
 export interface DebugSessionRecord {
   id: string;
   userId?: string;
@@ -40,7 +43,18 @@ export interface DebugSessionRecord {
   originalCode: string;
   problemSummary: string;
   finalFixedCode: string;
-  status: 'clean' | 'fixed' | 'syntax_error' | 'runtime_error' | 'logical_error';
+  status:
+    | 'clean'
+    | 'fixed'
+    | 'verified'
+    | 'unverified'
+    | 'failed'
+    | 'no_candidate'
+    | 'cancelled'
+    | 'syntax_error'
+    | 'runtime_error'
+    | 'logical_error';
+  verificationStatus?: VerificationStatus;
   modelUsed: string;
   attempts: number;
   durationMs: number;
@@ -79,14 +93,14 @@ export interface IssueRecord {
     failedAsExpected: boolean;
     unavailable?: boolean;
     output: string;
-    exitCode?: number;
+    exitCode?: number | null;
   };
   rootCause?: {
     summary: string;
     affectedFiles: string[];
     evidence: string[];
   };
-  status: 'open' | 'reproduced' | 'in_progress' | 'resolved' | 'failed';
+  status: 'open' | 'reproduced' | 'in_progress' | 'resolved' | 'failed' | 'cancelled';
   createdAt: string;
 }
 
@@ -95,6 +109,7 @@ export interface PatchRecord {
   issueId: string;
   repositoryId: string;
   sourceSnapshotHash?: string;
+  candidateSnapshotHash?: string;
   plan: {
     targetFiles: string[];
     summary: string;
@@ -102,11 +117,39 @@ export interface PatchRecord {
   };
   diff: string;
   changedFiles: string[];
-  status: 'proposed' | 'testing' | 'verified' | 'approved' | 'rejected' | 'rolled_back' | 'applied';
+  status:
+    | 'no_candidate'
+    | 'unverified'
+    | 'failed'
+    | 'verified'
+    | 'cancelled'
+    | 'proposed'
+    | 'testing'
+    | 'approved'
+    | 'rejected'
+    | 'rolled_back'
+    | 'applied';
+  verificationStatus?: VerificationStatus;
+  approvalStatus?: ApprovalStatus;
+  sourceMutationAllowed?: boolean;
+  approvalEligible?: boolean;
+  approvalIneligibilityReasons?: string[];
   verification: {
+    baselineReproduced?: boolean;
     reproductionPassed: boolean;
     existingTestsPassed: boolean;
+    reproductionAttempted?: boolean;
+    regressionAttempted?: boolean;
+    unavailable?: boolean;
     regressionsDetected: number;
+    totalTests?: number | null;
+    passedTests?: number | null;
+    failedTests?: number | null;
+    skippedTests?: number | null;
+    executionTime?: number;
+    exitCode?: number | null;
+    timedOut?: boolean;
+    verificationStatus?: VerificationStatus;
     details: string;
   };
   review: {

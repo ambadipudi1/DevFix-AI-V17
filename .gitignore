@@ -1,18 +1,40 @@
+# Dependencies & Build Artifacts
 node_modules/
 dist/
 build/
 coverage/
+*.tsbuildinfo
+
+# Caches & Temporary Files
 .DS_Store
 *.log
 logs/
 .tmp/
 temp/
-checkpoints/*.pt
-checkpoints/*.png
+.cache/
+.vite/
+.pytest_cache/
+__pycache__/
+*.py[cod]
+*.corrupt.*
+
+# Secrets & Environment Files (keep .env.example)
 .env
 .env.*
 !.env.example
+*.pem
+*.key
+*.secret
 
+# Runtime Data & Workspaces
 /data/devfix.json*
 /data/workspaces/
+
+# Generated Model Checkpoints & Artifacts
+checkpoints/
 /transformer-lab/checkpoints/
+*.pt
+*.pth
+*.ckpt
+*.safetensors
+checkpoints/*.png

@@ -42,9 +42,12 @@ import {
 import { authFetch, useAuthSession } from '../services/authClient';
 
 export const PredictiveDashboardPage: React.FC = () => {
-  const { isAuthenticated } = useAuthSession();
+  const { isAuthenticated, user } = useAuthSession();
   const [report, setReport] = useState<PredictionReport | null>(null);
   const [qualityMetrics, setQualityMetrics] = useState<ContinuousQualityMetrics | null>(null);
+  const [availableRepos, setAvailableRepos] = useState<Array<{ id: string; name: string }>>([
+    { id: 'repo_demo_01', name: 'auth-api-demo (Auth, Payments, Web)' },
+  ]);
   const [loading, setLoading] = useState<boolean>(false);
   const [qualityScanning, setQualityScanning] = useState<boolean>(false);
   const [error, setError] = useState<string | null>(null);
@@ -75,6 +78,34 @@ export const PredictiveDashboardPage: React.FC = () => {
       console.info('[Predictive Dashboard]: Quality metrics load notice:', err.message);
     }
   };
+
+  useEffect(() => {
+    if (!isAuthenticated) {
+      setAvailableRepos([{ id: 'repo_demo_01', name: 'auth-api-demo (Auth, Payments, Web)' }]);
+      setSelectedRepoId('repo_demo_01');
+      setReport(null);
+      setQualityMetrics(null);
+      setMcpToolOutput(null);
+      setSelectedEvidence(null);
+      return;
+    }
+
+    let cancelled = false;
+    authFetch('/api/repositories')
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data) => {
+        if (cancelled || !data?.success || !Array.isArray(data.data)) return;
+        const baseOption = { id: 'repo_demo_01', name: 'auth-api-demo (Auth, Payments, Web)' };
+        const userOptions = data.data
+          .filter((r: any) => r.id !== 'repo_demo_01')
+          .map((r: any) => ({ id: r.id, name: `${r.name} (${r.filesCount} files)` }));
+        setAvailableRepos([baseOption, ...userOptions]);
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [isAuthenticated, user?.id]);
 
   const fetchLatestPrediction = async (repoId: string) => {
     if (!isAuthenticated) {
@@ -253,11 +284,11 @@ export const PredictiveDashboardPage: React.FC = () => {
   ];
 
   return (
-    <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-8 animate-fadeIn">
+    <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-8 animate-fadeIn overflow-x-hidden">
       {/* Header Banner */}
       <div className="flex flex-col md:flex-row md:items-center justify-between gap-4 pb-6 border-b border-slate-800 mb-8">
-        <div>
-          <div className="flex items-center gap-2">
+        <div className="min-w-0">
+          <div className="flex items-center gap-2 flex-wrap">
             <span className="px-2.5 py-0.5 rounded text-[11px] font-mono font-bold tracking-wider uppercase bg-emerald-950/80 text-emerald-400 border border-emerald-700/50">
               Phase 9: Continuous Quality
             </span>
@@ -266,7 +297,7 @@ export const PredictiveDashboardPage: React.FC = () => {
             </span>
           </div>
           <h1 className="text-2xl sm:text-3xl font-bold font-mono tracking-tight text-slate-100 flex items-center gap-3 mt-2">
-            <TrendingUp className="w-8 h-8 text-cyan-400" />
+            <TrendingUp className="w-8 h-8 text-cyan-400 shrink-0" />
             Continuous Quality &amp; Predictive Maintenance
           </h1>
           <p className="text-slate-400 text-sm mt-1 font-mono">
@@ -279,15 +310,19 @@ export const PredictiveDashboardPage: React.FC = () => {
           <select
             value={selectedRepoId}
             onChange={(e) => setSelectedRepoId(e.target.value)}
-            className="bg-[#111726] border border-slate-700 text-slate-200 text-xs sm:text-sm font-mono rounded-lg px-3 py-2 outline-none cursor-pointer hover:border-cyan-500/50"
+            className="bg-[#111726] border border-slate-700 text-slate-200 text-xs sm:text-sm font-mono rounded-lg px-3 py-2 outline-none cursor-pointer hover:border-cyan-500/50 max-w-full"
           >
-            <option value="repo_demo_01">auth-api-demo (Auth, Payments, Web)</option>
+            {availableRepos.map((repo) => (
+              <option key={repo.id} value={repo.id}>
+                {repo.name}
+              </option>
+            ))}
           </select>
 
           <button
             type="button"
             onClick={() => handleRunContinuousMaintenance(selectedRepoId)}
-            disabled={qualityScanning}
+            disabled={qualityScanning || !isAuthenticated}
             className="flex items-center gap-2 px-3.5 py-2 rounded-lg bg-emerald-950/90 hover:bg-emerald-900 text-emerald-300 border border-emerald-600/60 font-mono text-xs sm:text-sm font-bold shadow-md transition-all disabled:opacity-50"
             title="Runs automated regression test suites, static quality gates, and feeds predictive telemetry"
           >
@@ -493,51 +528,57 @@ export const PredictiveDashboardPage: React.FC = () => {
               </span>
             </div>
 
-            <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
-              {qualityMetrics?.gates.map((gate) => (
-                <div
-                  key={gate.id}
-                  className={`bg-[#111726] border rounded-xl p-4 shadow-lg transition-all ${
-                    gate.status === 'passed'
-                      ? 'border-emerald-700/40 hover:border-emerald-500/60'
-                      : gate.status === 'warning'
-                      ? 'border-amber-700/40 hover:border-amber-500/60'
-                      : 'border-rose-700/40 hover:border-rose-500/60'
-                  }`}
-                >
-                  <div className="flex items-center justify-between pb-2 border-b border-slate-800">
-                    <span className="font-mono font-semibold text-xs text-slate-200">
-                      {gate.name}
-                    </span>
-                    <span
-                      className={`text-[10px] font-mono uppercase font-bold px-2 py-0.5 rounded border ${
-                        gate.status === 'passed'
-                          ? 'bg-emerald-950 text-emerald-300 border-emerald-600/60'
-                          : gate.status === 'warning'
-                          ? 'bg-amber-950 text-amber-300 border-amber-600/60'
-                          : 'bg-rose-950 text-rose-300 border-rose-600/60'
-                      }`}
-                    >
-                      {gate.status.toUpperCase()}
-                    </span>
-                  </div>
-
-                  <div className="mt-3">
-                    <div className="text-base font-bold font-mono text-slate-100">
-                      {gate.metricLabel}
+            {(!qualityMetrics?.gates || qualityMetrics.gates.length === 0) ? (
+              <div className="bg-[#111726]/60 border border-dashed border-slate-700 rounded-xl p-8 text-center font-mono text-xs text-slate-400">
+                No quality gates recorded for this repository yet. Sign in and click "Run Quality Cycle (Phase 9)" to evaluate quality health gates.
+              </div>
+            ) : (
+              <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
+                {qualityMetrics.gates.map((gate) => (
+                  <div
+                    key={gate.id}
+                    className={`bg-[#111726] border rounded-xl p-4 shadow-lg transition-all ${
+                      gate.status === 'passed'
+                        ? 'border-emerald-700/40 hover:border-emerald-500/60'
+                        : gate.status === 'warning'
+                        ? 'border-amber-700/40 hover:border-amber-500/60'
+                        : 'border-rose-700/40 hover:border-rose-500/60'
+                    }`}
+                  >
+                    <div className="flex items-center justify-between pb-2 border-b border-slate-800">
+                      <span className="font-mono font-semibold text-xs text-slate-200">
+                        {gate.name}
+                      </span>
+                      <span
+                        className={`text-[10px] font-mono uppercase font-bold px-2 py-0.5 rounded border ${
+                          gate.status === 'passed'
+                            ? 'bg-emerald-950 text-emerald-300 border-emerald-600/60'
+                            : gate.status === 'warning'
+                            ? 'bg-amber-950 text-amber-300 border-amber-600/60'
+                            : 'bg-rose-950 text-rose-300 border-rose-600/60'
+                        }`}
+                      >
+                        {gate.status.toUpperCase()}
+                      </span>
                     </div>
-                    <p className="text-xs text-slate-400 font-sans mt-1">
-                      {gate.description}
-                    </p>
-                  </div>
 
-                  <div className="mt-3 pt-2 border-t border-slate-800/80 text-[11px] font-mono text-slate-500 flex justify-between">
-                    <span>Threshold:</span>
-                    <span className="text-slate-400">{gate.threshold}</span>
+                    <div className="mt-3">
+                      <div className="text-base font-bold font-mono text-slate-100">
+                        {gate.metricLabel}
+                      </div>
+                      <p className="text-xs text-slate-400 font-sans mt-1">
+                        {gate.description}
+                      </p>
+                    </div>
+
+                    <div className="mt-3 pt-2 border-t border-slate-800/80 text-[11px] font-mono text-slate-500 flex justify-between">
+                      <span>Threshold:</span>
+                      <span className="text-slate-400">{gate.threshold}</span>
+                    </div>
                   </div>
-                </div>
-              ))}
-            </div>
+                ))}
+              </div>
+            )}
           </div>
 
           {/* Proactive Quality Alerts Feed */}

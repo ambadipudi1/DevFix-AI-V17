@@ -5,8 +5,10 @@ export function securityHeadersMiddleware(req: Request, res: Response, next: Nex
   // Prevent MIME type sniffing
   res.setHeader('X-Content-Type-Options', 'nosniff');
 
-  // Clickjacking protection (allow same origin)
-  res.setHeader('X-Frame-Options', 'SAMEORIGIN');
+  // Allow embedding inside AI Studio preview iframe unless strict frame protection is enabled
+  if (process.env.STRICT_FRAME_OPTIONS === 'true') {
+    res.setHeader('X-Frame-Options', 'SAMEORIGIN');
+  }
 
   // Cross-site scripting filter
   res.setHeader('X-XSS-Protection', '1; mode=block');

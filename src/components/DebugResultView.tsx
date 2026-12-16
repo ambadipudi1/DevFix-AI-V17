@@ -41,9 +41,12 @@ export const DebugResultView: React.FC<DebugResultViewProps> = ({ result, onAppl
 
   const exec = result.execution || result.test;
   const rev = result.review;
-  const isSmokeVerified = Boolean(rev?.approved && exec?.attempted && exec?.success);
+  const vStatus = result.verificationStatus || rev?.verificationStatus;
+  const isSmokeVerified = Boolean(rev?.approved && exec?.attempted && exec?.success && vStatus !== 'no_candidate');
+  const isNoCandidate = vStatus === 'no_candidate';
+  const isCancelled = vStatus === 'cancelled';
   const isRejected =
-    rev?.disposition === 'rejected' || Boolean(exec?.attempted && !exec?.success);
+    vStatus === 'failed' || rev?.disposition === 'rejected' || Boolean(exec?.attempted && !exec?.success);
 
   const statusConfig = isSmokeVerified
     ? {
@@ -55,9 +58,23 @@ export const DebugResultView: React.FC<DebugResultViewProps> = ({ result, onAppl
         icon: CheckCircle2,
         glow: 'shadow-emerald-900/20',
       }
+    : isCancelled
+    ? {
+        label: 'CANCELLED BY USER',
+        bg: 'bg-slate-900/80 border-slate-600/60 text-slate-300',
+        icon: AlertTriangle,
+        glow: 'shadow-slate-900/20',
+      }
+    : isNoCandidate
+    ? {
+        label: 'NO CANDIDATE PATCH (MANUAL FIX REQUIRED)',
+        bg: 'bg-rose-950/60 border-rose-600/50 text-rose-300',
+        icon: AlertCircle,
+        glow: 'shadow-rose-900/20',
+      }
     : isRejected
     ? {
-        label: 'NEEDS REVISION',
+        label: 'VERIFICATION FAILED — NEEDS REVISION',
         bg: 'bg-rose-950/60 border-rose-600/50 text-rose-300',
         icon: AlertCircle,
         glow: 'shadow-rose-900/20',
@@ -79,10 +96,10 @@ export const DebugResultView: React.FC<DebugResultViewProps> = ({ result, onAppl
     (result.modelTarget === 'gemini' ? 'Gemini Multi-Agent' : 'Static Analyzer');
 
   return (
-    <div className="flex flex-col gap-6 animate-fadeIn">
+    <div className="flex flex-col gap-6 animate-fadeIn min-w-0">
       {/* 1. Status Banner & Reviewer Verdict */}
       <div
-        className={`rounded-2xl border p-5 shadow-xl ${statusConfig.bg} ${statusConfig.glow} backdrop-blur-sm transition-all`}
+        className={`rounded-2xl border p-5 shadow-xl ${statusConfig.bg} ${statusConfig.glow} backdrop-blur-sm transition-all min-w-0`}
       >
         <div className="flex flex-wrap items-center justify-between gap-3 pb-3 border-b border-white/10">
           <div className="flex items-center gap-2.5">
@@ -301,12 +318,16 @@ export const DebugResultView: React.FC<DebugResultViewProps> = ({ result, onAppl
             ></span>
             <span
               className={`text-xs font-mono font-semibold uppercase tracking-wider flex items-center gap-1.5 ${
-                isSmokeVerified ? 'text-emerald-400' : 'text-amber-300'
+                isSmokeVerified ? 'text-emerald-400' : isNoCandidate || isRejected ? 'text-rose-300' : 'text-amber-300'
               }`}
             >
               <Code className="w-3.5 h-3.5" />
               {isSmokeVerified
                 ? 'Candidate Code (Smoke Verified)'
+                : isNoCandidate
+                ? 'Source Unchanged (No Candidate Diff)'
+                : isRejected
+                ? 'Candidate Code (Verification Failed)'
                 : 'Candidate Code (Unverified Static Proposal)'}
             </span>
           </div>

@@ -73,7 +73,8 @@ export async function runAnalyzerAgent(
   code: string,
   description?: string,
   includeProjectContext: boolean = false,
-  toolsUsed?: Set<string>
+  toolsUsed?: Set<string>,
+  trace?: { requestId?: string; userId?: string }
 ): Promise<AnalysisResult> {
   let projectContextSnippet = '';
 
@@ -83,7 +84,7 @@ export async function runAnalyzerAgent(
     description?.toLowerCase().includes('import')
   ) {
     try {
-      const projectSummary = await mcpClient.inspectProject({ subDirectory: 'src' }, 'Analyzer');
+      const projectSummary = await mcpClient.inspectProject({ subDirectory: 'src' }, 'Analyzer', trace);
       toolsUsed?.add('inspect_project');
       projectContextSnippet = `
 MCP Tool Context (inspect_project):

@@ -14,8 +14,11 @@ const handleHealth = (req: Request, res: Response) => {
   const isHealthy = dbHealth.status === 'healthy';
   const statusCode = isHealthy ? 200 : 503;
 
+  const isReady = isHealthy && mcpServer && mcpServer.listTools().length > 0;
+
   res.status(statusCode).json({
     status: isHealthy ? 'healthy' : 'degraded',
+    ready: isReady,
     application: {
       name: 'DevFix AI Platform',
       status: isHealthy ? 'healthy' : 'degraded',
@@ -38,6 +41,7 @@ const handleHealth = (req: Request, res: Response) => {
         '/api/quality',
         '/api/cicd',
         '/api/health',
+        '/api/ready',
       ],
     },
     database: {
@@ -51,7 +55,28 @@ const handleHealth = (req: Request, res: Response) => {
   });
 };
 
-const handleHealthDeps = async (req: Request, res: Response) => {
+const handleReadiness = (_req: Request, res: Response) => {
+  const dbHealth = db.checkHealth();
+  const mcpCount = mcpServer ? mcpServer.listTools().length : 0;
+  const assetsReady =
+    config.nodeEnv !== 'production' ||
+    fs.existsSync('dist/client/index.html');
+
+  const ready = dbHealth.status === 'healthy' && dbHealth.writable && mcpCount > 0 && assetsReady;
+
+  res.status(ready ? 200 : 503).json({
+    status: ready ? 'ready' : 'not_ready',
+    ready,
+    checks: {
+      database: dbHealth.status === 'healthy' && dbHealth.writable,
+      mcpToolsLoaded: mcpCount > 0,
+      frontendAssets: assetsReady,
+    },
+    timestamp: new Date().toISOString(),
+  });
+};
+
+const handleHealthDeps = async (_req: Request, res: Response) => {
   const dbHealth = db.checkHealth();
   const dbStatus = dbHealth.status;
   const geminiStatus = config.hasGeminiKey ? 'available' : 'unconfigured_fallback_ready';
@@ -65,9 +90,10 @@ const handleHealthDeps = async (req: Request, res: Response) => {
   }
 
   const mcpStatus = mcpServer && mcpServer.listTools().length > 0 ? 'healthy' : 'unavailable';
+  const allOk = dbStatus === 'healthy' && mcpStatus === 'healthy';
 
-  res.json({
-    status: dbStatus === 'healthy' ? 'ok' : 'degraded',
+  res.status(allOk ? 200 : 503).json({
+    status: allOk ? 'ok' : 'degraded',
     timestamp: new Date().toISOString(),
     uptimeSeconds: Math.floor((Date.now() - startTime) / 1000),
     dependencies: {
@@ -80,9 +106,11 @@ const handleHealthDeps = async (req: Request, res: Response) => {
     capabilities: {
       hostExecutionEnabled: ExecutionPolicy.isHostExecutionEnabled(),
       sourceMutationEnabled: ExecutionPolicy.isSourceMutationEnabled(),
+      geminiConfigured: config.hasGeminiKey,
     },
     modelRouter: {
       primary: config.hasGeminiKey ? config.geminiModel : 'staticAnalysis',
+      geminiConfigured: config.hasGeminiKey,
       fallbackAvailable: true,
     },
   });
@@ -90,6 +118,9 @@ const handleHealthDeps = async (req: Request, res: Response) => {
 
 router.get('/health', handleHealth);
 router.get('/api/health', handleHealth);
+
+router.get('/ready', handleReadiness);
+router.get('/api/ready', handleReadiness);
 
 router.get('/health/dependencies', handleHealthDeps);
 router.get('/api/health/dependencies', handleHealthDeps);

@@ -81,7 +81,14 @@ router.post(
     }
 
     try {
-      const zipBuffer = Buffer.from(zipBase64, 'base64');
+      const normalizedB64 = zipBase64.replace(/^data:[^;]+;base64,/, '').replace(/\s+/g, '');
+      if (!normalizedB64 || !/^[A-Za-z0-9+/=]+$/.test(normalizedB64) || normalizedB64.length % 4 !== 0) {
+        return res.status(400).json({ success: false, error: 'Invalid base64 ZIP payload.' });
+      }
+      const zipBuffer = Buffer.from(normalizedB64, 'base64');
+      if (zipBuffer.length < 4 || zipBuffer[0] !== 0x50 || zipBuffer[1] !== 0x4b) {
+        return res.status(400).json({ success: false, error: 'Invalid ZIP archive signature.' });
+      }
       const repo = await RepositoryImporter.importFromZip(zipBuffer, name, req.userId);
       return res.status(201).json({ success: true, data: repo });
     } catch (err: any) {
@@ -132,11 +139,22 @@ router.get('/:id/file', (req: Request, res: Response) => {
     return res.status(403).json({ success: false, error: 'Path escapes workspace boundaries.' });
   }
 
-  if (!fs.existsSync(resolved) || fs.lstatSync(resolved).isSymbolicLink()) {
+  if (!fs.existsSync(resolved)) {
     return res.status(404).json({ success: false, error: 'File not found.' });
   }
 
-  const content = fs.readFileSync(resolved, 'utf8');
+  const lstat = fs.lstatSync(resolved);
+  if (lstat.isSymbolicLink() || !lstat.isFile()) {
+    return res.status(404).json({ success: false, error: 'File not found or not a regular file.' });
+  }
+
+  const realWorkspace = fs.realpathSync(resolvedWorkspace);
+  const realTarget = fs.realpathSync(resolved);
+  if (!realTarget.startsWith(realWorkspace + path.sep)) {
+    return res.status(403).json({ success: false, error: 'Resolved path escapes workspace boundaries.' });
+  }
+
+  const content = fs.readFileSync(realTarget, 'utf8');
   return res.json({
     success: true,
     data: {
@@ -153,7 +171,7 @@ router.post('/:id/diagnose-stream', rateLimiters.ai, async (req: Request, res: R
   if (!repo) return;
 
   const { issueDescription, errorLogs } = req.body || {};
-  if (!issueDescription || typeof issueDescription !== 'string') {
+  if (!issueDescription || typeof issueDescription !== 'string' || !issueDescription.trim()) {
     return res.status(400).json({ success: false, error: 'issueDescription is required.' });
   }
 
@@ -161,8 +179,17 @@ router.post('/:id/diagnose-stream', rateLimiters.ai, async (req: Request, res: R
   res.setHeader('Cache-Control', 'no-cache');
   res.setHeader('Connection', 'keep-alive');
 
-  const sendEvent = (data: any) => {
+  let streamClosed = false;
+  const abortController = new AbortController();
+  res.on('close', () => {
     if (!res.writableEnded) {
+      streamClosed = true;
+      abortController.abort();
+    }
+  });
+
+  const sendEvent = (data: any) => {
+    if (!streamClosed && !abortController.signal.aborted && !res.writableEnded) {
       res.write(`data: ${JSON.stringify(data)}\n\n`);
     }
   };
@@ -177,15 +204,24 @@ router.post('/:id/diagnose-stream', rateLimiters.ai, async (req: Request, res: R
       (progressEvent) => {
         sendEvent({ type: 'progress', event: progressEvent });
       },
-      req.id || `repo_diag_${Date.now()}`
+      req.id || `repo_diag_${Date.now()}`,
+      abortController.signal
     );
 
     sendEvent({ type: 'result', data: result });
-    res.end();
+    if (!res.writableEnded) res.end();
   } catch (err: any) {
+    if (err?.name === 'AbortError' || abortController.signal.aborted) {
+      logger.info('diagnose_stream_cancelled', req.id || 'repo_diag', {
+        repositoryId: repo.id,
+        userId: req.userId,
+      });
+      if (!res.writableEnded) res.end();
+      return;
+    }
     logger.error('diagnose_stream_failed', req.id || 'repo_diag', 'ORCHESTRATOR_ERROR', err.message);
     sendEvent({ type: 'error', error: err.message });
-    res.end();
+    if (!res.writableEnded) res.end();
   }
 });
 
@@ -205,26 +241,56 @@ router.post('/issues/:id/approve', (req: Request, res: Response) => {
     return res.status(404).json({ success: false, error: 'No patch found for this issue.' });
   }
 
-  if (patch.status !== 'proposed') {
+  const currentApproval = patch.approvalStatus || (
+    patch.status === 'approved' || patch.status === 'rejected' || patch.status === 'applied'
+      ? patch.status
+      : 'pending'
+  );
+
+  if (
+    currentApproval === 'approved' ||
+    currentApproval === 'rejected' ||
+    currentApproval === 'applied' ||
+    patch.status === 'approved' ||
+    patch.status === 'rejected' ||
+    patch.status === 'applied'
+  ) {
     return res.status(409).json({
       success: false,
-      error: `Patch decision already finalized with status '${patch.status}'.`,
+      error: `Patch decision already finalized (verification=${patch.verificationStatus || patch.status}, approval=${currentApproval}).`,
     });
   }
 
+  const prevStatus = patch.status;
+  const prevApprovalStatus = currentApproval;
+
   try {
-    db.updatePatch(patch.id, { status: 'approved' });
-    const applied = WorkspaceManager.applyApprovedPatchToSource(issue.repositoryId, patch.id);
+    db.updatePatch(patch.id, { status: 'approved', approvalStatus: 'approved' });
+    const applied = WorkspaceManager.applyApprovedPatchToSource(issue.repositoryId, patch.id, {
+      requesterUserId: req.userId,
+      requesterRole: req.userRole,
+    });
     db.updateIssue(issue.id, { status: 'resolved' });
     return res.json({
       success: true,
       message: 'Patch approved by developer and successfully applied to source repository.',
-      data: applied,
+      data: {
+        ...applied,
+        approvalStatus: 'applied',
+        verificationStatus: patch.verificationStatus || 'verified',
+      },
     });
   } catch (err: any) {
     // Revert provisional approval so repeated requests remain consistent and truthful
-    db.updatePatch(patch.id, { status: 'proposed' });
+    db.updatePatch(patch.id, { status: prevStatus, approvalStatus: prevApprovalStatus });
 
+    if (err?.code === 'FORBIDDEN_REPOSITORY') {
+      return res.status(403).json({
+        success: false,
+        code: 'FORBIDDEN_REPOSITORY',
+        error: err.message,
+      });
+    }
     if (err?.code === 'SOURCE_MUTATION_DISABLED') {
       return res.status(403).json({
         success: false,
@@ -233,10 +299,23 @@ router.post('/issues/:id/approve', (req: Request, res: Response) => {
         error: err.message,
       });
     }
-    if (err?.code === 'SNAPSHOT_CONFLICT') {
+    if (err?.code === 'SNAPSHOT_CONFLICT' || err?.code === 'INVALID_PATCH_STATUS') {
       return res.status(409).json({
         success: false,
-        code: 'SNAPSHOT_CONFLICT',
+        code: err.code,
+        error: err.message,
+      });
+    }
+    if (
+      err?.code === 'EMPTY_PATCH' ||
+      err?.code === 'MISSING_EXECUTION_EVIDENCE' ||
+      err?.code === 'BASELINE_NOT_REPRODUCED' ||
+      err?.code === 'FAILED_TESTS' ||
+      err?.code === 'REVIEW_REJECTED'
+    ) {
+      return res.status(422).json({
+        success: false,
+        code: err.code,
         error: err.message,
       });
     }
@@ -258,16 +337,23 @@ router.post('/issues/:id/reject', (req: Request, res: Response) => {
   const patches = db.getPatchesByIssue(issue.id);
   const patch = patches[0];
 
-  if (patch && (patch.status === 'rejected' || patch.status === 'applied')) {
+  if (
+    patch &&
+    (patch.status === 'rejected' ||
+      patch.status === 'applied' ||
+      patch.approvalStatus === 'rejected' ||
+      patch.approvalStatus === 'applied')
+  ) {
     return res.status(409).json({
       success: false,
-      error: `Cannot reject patch in '${patch.status}' state.`,
+      error: `Cannot reject patch in '${patch.approvalStatus || patch.status}' state.`,
     });
   }
 
   if (patch) {
     db.updatePatch(patch.id, {
       status: 'rejected',
+      approvalStatus: 'rejected',
       rejectionReason: String(reason).slice(0, 500),
     });
   }

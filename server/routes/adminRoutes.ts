@@ -2,7 +2,7 @@ import { Router, Request, Response } from 'express';
 import { metrics } from '../observability/metrics';
 import { logger } from '../observability/logger';
 import { tracer } from '../observability/tracer';
-import { db } from '../database/db';
+import { db, VerificationStatus } from '../database/db';
 import { ModelRouter } from '../services/modelRouter';
 import { StaticAnalyzerFallback } from '../services/staticAnalyzer';
 import { mcpServer } from '../../mcp-server/server';
@@ -84,6 +84,9 @@ router.post(
         language: 'Python',
         code: correctedCode,
       },
+      requesterAgent: 'Tester Agent (Admin E2E Demo)',
+      userId: req.userId,
+      requestId,
     });
 
     const unavailable = Boolean(mcpResult.data?.unavailable);
@@ -101,14 +104,25 @@ router.post(
     );
 
     tracer.stepStart(requestId, 'Reviewer Agent', 'Reviewer Agent', 'Reviewing verification evidence');
-    const reviewApproved = executionSucceeded;
-    const reviewSummary = unavailable
+    const hasCandidate = correctedCode.trim() !== code.trim();
+    const reviewApproved = hasCandidate && executionSucceeded;
+    const verificationStatus: VerificationStatus = !hasCandidate
+      ? 'no_candidate'
+      : unavailable
+      ? 'unverified'
+      : reviewApproved
+      ? 'verified'
+      : 'failed';
+    const reviewSummary = !hasCandidate
+      ? 'No candidate patch diff was generated (no_candidate).'
+      : unavailable
       ? 'Static analysis proposed a boundary fix, but host code execution is disabled by default so runtime verification is unavailable.'
       : reviewApproved
       ? 'All runtime execution checks passed.'
       : 'Verification execution failed; review required.';
     tracer.stepEnd(requestId, 'Reviewer Agent', reviewApproved ? 'success' : 'skipped', reviewSummary, {
       approved: reviewApproved,
+      verificationStatus,
     });
 
     const totalDuration = Date.now() - startTime;
@@ -121,11 +135,12 @@ router.post(
         originalCode: code,
         problemSummary: analysis.summary,
         finalFixedCode: correctedCode,
-        status: 'fixed',
+        status: verificationStatus,
+        verificationStatus,
         modelUsed: route.target,
         attempts: 1,
         durationMs: totalDuration,
-        verificationPassed: executionSucceeded,
+        verificationPassed: reviewApproved,
         mcpToolsUsed: ['run_code'],
       });
     }
@@ -135,6 +150,7 @@ router.post(
       requestId,
       durationMs: totalDuration,
       modelTarget: route.target,
+      verificationStatus,
       analysis,
       fixedCode: correctedCode,
       execution: {
@@ -146,6 +162,7 @@ router.post(
       },
       review: {
         approved: reviewApproved,
+        verificationStatus,
         summary: reviewSummary,
       },
     });

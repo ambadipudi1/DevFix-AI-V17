@@ -657,6 +657,9 @@ export class TestingValidationAgent {
           language: snippet.language,
           code: result.correctedCode,
         },
+        requesterAgent: this.AGENT_NAME,
+        userId: 'system_audit',
+        requestId: executionId,
       });
       const execUnavailable = Boolean(executionCheck.data?.unavailable);
       const passed = Boolean(

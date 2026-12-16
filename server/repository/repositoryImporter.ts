@@ -21,8 +21,8 @@ export class RepositoryImporter {
     repoName: string = 'imported-repo',
     userId?: string
   ): Promise<RepositoryRecord> {
-    if (!Buffer.isBuffer(zipBuffer) || zipBuffer.length === 0) {
-      throw new Error('ZIP buffer cannot be empty.');
+    if (!Buffer.isBuffer(zipBuffer) || zipBuffer.length < 4 || zipBuffer[0] !== 0x50 || zipBuffer[1] !== 0x4b) {
+      throw new Error('Invalid or empty ZIP archive.');
     }
 
     if (zipBuffer.length > config.maxRepoImportBytes) {
@@ -52,6 +52,7 @@ export class RepositoryImporter {
       }
 
       const resolvedSource = path.resolve(sourceDir);
+      const seenEntries = new Set<string>();
       let totalExpandedBytes = 0;
 
       for (const entry of zipEntries) {
@@ -69,14 +70,21 @@ export class RepositoryImporter {
 
         if (entry.isDirectory) continue;
 
-        const normalizedEntry = entryName.replace(/\\/g, '/');
+        const normalizedEntry = entryName.replace(/\\/g, '/').replace(/^\/+/, '');
+        const rawNormalized = entryName.replace(/\\/g, '/');
         if (
-          normalizedEntry.startsWith('/') ||
-          /^[A-Za-z]:/.test(normalizedEntry) ||
-          normalizedEntry.split('/').includes('..')
+          rawNormalized.startsWith('/') ||
+          /^[A-Za-z]:/.test(rawNormalized) ||
+          rawNormalized.split('/').includes('..')
         ) {
           throw new Error(`Security Violation: Invalid relative path '${entryName}'`);
         }
+
+        const duplicateKey = normalizedEntry.toLowerCase();
+        if (seenEntries.has(duplicateKey)) {
+          throw new Error(`Security Violation: Duplicate ZIP entry rejected ('${entryName}')`);
+        }
+        seenEntries.add(duplicateKey);
 
         // Zip-Slip Security Check: ensure resolved path strictly begins inside resolvedSource
         const targetFilePath = path.resolve(sourceDir, normalizedEntry);
@@ -123,6 +131,11 @@ export class RepositoryImporter {
         const targetDir = path.dirname(targetFilePath);
         if (!fs.existsSync(targetDir)) {
           fs.mkdirSync(targetDir, { recursive: true });
+        }
+        const realSource = fs.realpathSync(resolvedSource);
+        const realTargetDir = fs.realpathSync(targetDir);
+        if (realTargetDir !== realSource && !realTargetDir.startsWith(realSource + path.sep)) {
+          throw new Error(`Security Violation: Resolved extraction directory escapes workspace boundary.`);
         }
 
         fs.writeFileSync(targetFilePath, data, { mode: 0o644 });

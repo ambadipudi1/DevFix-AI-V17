@@ -133,6 +133,9 @@ export const CicdDashboardSection: React.FC = () => {
 
   const fetchCicdStatus = async () => {
     if (!isAuthenticated) {
+      setCicdData(null);
+      setSimulationResult(null);
+      setHealthProbeResult(null);
       setIsLoading(false);
       return;
     }
@@ -153,7 +156,13 @@ export const CicdDashboardSection: React.FC = () => {
   };
 
   const loadExistingConfig = async () => {
-    if (!isAuthenticated) return;
+    if (!isAuthenticated) {
+      setRepoInput('');
+      setTokenInput('');
+      setRenderHookInput('');
+      setRenderHealthInput('');
+      return;
+    }
     try {
       const res = await authFetch('/api/cicd/config');
       if (!res.ok) return;
@@ -365,42 +374,49 @@ export const CicdDashboardSection: React.FC = () => {
 
       {/* Connection & Context Status Banner */}
       <div className="bg-[#0f172a] border border-slate-800 rounded-2xl p-4 flex flex-col md:flex-row md:items-center justify-between gap-4 text-xs">
-        <div className="flex flex-wrap items-center gap-4">
-          <div className="flex items-center gap-2">
-            <span className="w-2.5 h-2.5 rounded-full bg-emerald-400 animate-pulse"></span>
-            <span className="text-slate-400">Target Repository:</span>
+        <div className="flex flex-wrap items-center gap-4 min-w-0">
+          <div className="flex items-center gap-2 min-w-0">
+            <span
+              className={`w-2.5 h-2.5 rounded-full shrink-0 ${
+                isAuthenticated && cicdData?.configured
+                  ? 'bg-emerald-400'
+                  : 'bg-amber-400'
+              }`}
+            ></span>
+            <span className="text-slate-400 shrink-0">Target Repository:</span>
             <a
               href={`https://github.com/${currentRepo}`}
               target="_blank"
               rel="noopener noreferrer"
-              className="font-mono font-bold text-indigo-300 hover:text-indigo-200 flex items-center gap-1 transition"
+              className="font-mono font-bold text-indigo-300 hover:text-indigo-200 flex items-center gap-1 transition truncate"
             >
               {currentRepo}
-              <ExternalLink className="w-3 h-3 text-indigo-400" />
+              <ExternalLink className="w-3 h-3 text-indigo-400 shrink-0" />
             </a>
           </div>
           <div className="h-4 w-px bg-slate-700 hidden sm:block"></div>
           <div className="flex items-center gap-1.5 text-slate-400">
-            <ShieldCheck className="w-3.5 h-3.5 text-emerald-400" />
+            <ShieldCheck className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
             <span>GitHub Token:</span>
-            <span className="text-emerald-400 font-medium">
-              {cicdData?.hasToken ? 'Authenticated (5,000 req/hr)' : 'Unset'}
+            <span className={cicdData?.hasToken ? 'text-emerald-400 font-medium' : 'text-amber-300 font-medium'}>
+              {!isAuthenticated ? 'Sign in required' : cicdData?.hasToken ? 'Configured (Server-side)' : 'Unset'}
             </span>
           </div>
           <div className="h-4 w-px bg-slate-700 hidden sm:block"></div>
-          <div className="flex items-center gap-1.5 text-slate-400">
-            <Cloud className="w-3.5 h-3.5 text-cyan-400" />
+          <div className="flex items-center gap-1.5 text-slate-400 min-w-0">
+            <Cloud className="w-3.5 h-3.5 text-cyan-400 shrink-0" />
             <span>Render Health Check:</span>
-            <code className="text-cyan-300 font-mono text-[11px] truncate max-w-xs">
-              {cicdData?.renderDeployment.productionHealthUrl || 'https://devfix-ai-a7av.onrender.com/api/health'}
+            <code className="text-cyan-300 font-mono text-[11px] truncate max-w-[220px]">
+              {cicdData?.renderDeployment.productionHealthUrl || '/api/health (Local)'}
             </code>
           </div>
         </div>
 
-        <div className="flex items-center gap-2 self-start md:self-auto">
+        <div className="flex items-center gap-2 self-start md:self-auto shrink-0">
           <button
             onClick={() => setIsConfigModalOpen(true)}
-            className="text-[11px] text-slate-400 hover:text-white underline underline-offset-2 transition"
+            disabled={!isAuthenticated}
+            className="text-[11px] text-slate-400 hover:text-white underline underline-offset-2 transition disabled:opacity-50"
           >
             Change Settings
           </button>
@@ -408,10 +424,10 @@ export const CicdDashboardSection: React.FC = () => {
       </div>
 
       {/* Section View Tabs */}
-      <div className="flex items-center gap-2 border-b border-slate-800 pb-2">
+      <div className="flex items-center gap-2 border-b border-slate-800 pb-2 overflow-x-auto">
         <button
           onClick={() => setActiveTab('telemetry')}
-          className={`flex items-center gap-2 px-4 py-2 rounded-xl text-xs font-semibold transition ${
+          className={`flex items-center gap-2 px-4 py-2 rounded-xl text-xs font-semibold transition whitespace-nowrap ${
             activeTab === 'telemetry'
               ? 'bg-indigo-600 text-white shadow-md shadow-indigo-600/30'
               : 'text-slate-400 hover:text-slate-200 hover:bg-slate-800/60'
@@ -422,7 +438,7 @@ export const CicdDashboardSection: React.FC = () => {
         </button>
         <button
           onClick={() => setActiveTab('architecture')}
-          className={`flex items-center gap-2 px-4 py-2 rounded-xl text-xs font-semibold transition ${
+          className={`flex items-center gap-2 px-4 py-2 rounded-xl text-xs font-semibold transition whitespace-nowrap ${
             activeTab === 'architecture'
               ? 'bg-indigo-600 text-white shadow-md shadow-indigo-600/30'
               : 'text-slate-400 hover:text-slate-200 hover:bg-slate-800/60'
@@ -433,7 +449,7 @@ export const CicdDashboardSection: React.FC = () => {
         </button>
         <button
           onClick={() => setActiveTab('deployment_guide')}
-          className={`flex items-center gap-2 px-4 py-2 rounded-xl text-xs font-semibold transition ${
+          className={`flex items-center gap-2 px-4 py-2 rounded-xl text-xs font-semibold transition whitespace-nowrap ${
             activeTab === 'deployment_guide'
               ? 'bg-indigo-600 text-white shadow-md shadow-indigo-600/30'
               : 'text-slate-400 hover:text-slate-200 hover:bg-slate-800/60'
@@ -640,11 +656,15 @@ export const CicdDashboardSection: React.FC = () => {
                   </div>
                   <div className="space-y-1">
                     <h3 className="text-base font-bold text-white flex items-center gap-2">
-                      Connected to {currentRepo} &bull; Ready for Push
+                      {!isAuthenticated
+                        ? `Sign in as admin to query live GitHub Actions telemetry for ${currentRepo}`
+                        : cicdData?.configured
+                        ? `Configured for ${currentRepo}`
+                        : `CI/CD Telemetry Not Yet Configured for ${currentRepo}`}
                     </h3>
                     <p className="text-xs text-slate-400 leading-relaxed max-w-2xl">
                       {cicdData?.message ||
-                        'GitHub Actions pipeline is configured in this repository. Push commits to main or trigger pre-flight checks below.'}
+                        'Sign in and configure repository credentials or trigger pre-flight checks below when host execution is enabled.'}
                     </p>
                   </div>
                 </div>

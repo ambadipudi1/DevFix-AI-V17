@@ -19,8 +19,9 @@ export interface MockTestRunResult {
   command: string;
   stdout: string;
   stderr: string;
-  exitCode: number;
+  exitCode: number | null;
   executionTimeMs: number;
+  timedOut?: boolean;
   unavailable?: boolean;
   reason?: string;
 }
@@ -34,7 +35,8 @@ export type MockCodeExecutionAdapter = (
 export type MockTestRunnerAdapter = (
   workspacePath: string,
   testCommand: string,
-  timeoutMs?: number
+  timeoutMs?: number,
+  signal?: AbortSignal
 ) => Promise<MockTestRunResult>;
 
 class ExecutionPolicyManager {

@@ -28,9 +28,39 @@ export async function runCodeReviewerAgent(
   testResult: TestVerificationResult,
   regressionResult: RegressionCheckResult
 ): Promise<CodeReviewResult> {
-  const combinedDiff = diffs.map((d) => d.unifiedDiff).join('\n\n');
+  const combinedDiff = diffs.map((d) => d.unifiedDiff).join('\n\n').trim();
+  const hasEffectiveDiff = diffs.length > 0 && combinedDiff.length > 0;
   const executionUnavailable = Boolean(testResult.unavailable || regressionResult.unavailable);
-  const allTestsPassed = !executionUnavailable && testResult.success && regressionResult.success;
+  const genuineTestCountsAvailable =
+    regressionResult.totalTests !== null &&
+    regressionResult.totalTests > 0 &&
+    regressionResult.passedTests !== null &&
+    regressionResult.failedTests !== null &&
+    regressionResult.failedTests === 0 &&
+    regressionResult.verificationStatus === 'verified';
+
+  const allTestsPassed =
+    hasEffectiveDiff &&
+    !executionUnavailable &&
+    testResult.attempted &&
+    testResult.success &&
+    regressionResult.attempted &&
+    regressionResult.success &&
+    regressionResult.regressionsDetected === 0 &&
+    genuineTestCountsAvailable;
+
+  if (!hasEffectiveDiff) {
+    return {
+      approved: false,
+      verified: false,
+      summary: 'No candidate file modifications or unified diff were generated.',
+      riskLevel: 'high',
+      concerns: ['No candidate diff exists for review.'],
+      recommendations: [
+        'Inspect root cause findings and author a targeted patch before running verification.',
+      ],
+    };
+  }
 
   if (executionUnavailable) {
     return {
@@ -41,10 +71,26 @@ export async function runCodeReviewerAgent(
       riskLevel: 'medium',
       concerns: [
         'Runtime verification was not executed on host (read-only mode).',
-        ...(combinedDiff ? [] : ['No file diff was produced for the candidate patch.']),
       ],
       recommendations: [
         'Inspect the unified diff and run your project test suite locally or in CI before applying.',
+      ],
+    };
+  }
+
+  if (testResult.success && (!genuineTestCountsAvailable || regressionResult.verificationStatus === 'unverified')) {
+    const reason =
+      regressionResult.totalTests === 0
+        ? 'Regression runner collected 0 tests, which cannot verify candidate correctness.'
+        : 'Regression runner exited without parseable test counts; verification status remains unverified.';
+    return {
+      approved: false,
+      verified: false,
+      summary: `Candidate patch remains UNVERIFIED: ${reason}`,
+      riskLevel: 'medium',
+      concerns: [reason],
+      recommendations: [
+        'Configure a test runner reporting explicit test counts and verify non-zero passing assertions.',
       ],
     };
   }
@@ -58,7 +104,7 @@ ${combinedDiff}
 Reproduction Test Verification:
 ${testResult.output}
 
-Regression Test Suite Result:
+Regression Test Suite Result (${regressionResult.passedTests}/${regressionResult.totalTests} passed):
 ${regressionResult.stdout}
 
 Return JSON:
@@ -81,8 +127,9 @@ Return JSON:
 
       if (res.text) {
         const parsed = JSON.parse(res.text);
+        const approved = Boolean(parsed.approved) && allTestsPassed;
         return {
-          approved: Boolean(parsed.approved) && allTestsPassed,
+          approved,
           verified: allTestsPassed,
           summary: String(parsed.summary || 'Review completed.'),
           riskLevel: parsed.riskLevel === 'high' || parsed.riskLevel === 'medium' ? parsed.riskLevel : 'low',
@@ -99,7 +146,7 @@ Return JSON:
     approved: allTestsPassed,
     verified: allTestsPassed,
     summary: allTestsPassed
-      ? 'Patch verified by reproduction and regression test execution with 0 detected regressions.'
+      ? `Patch verified by reproduction and ${regressionResult.passedTests}/${regressionResult.totalTests} passing regression assertions with 0 detected regressions.`
       : 'Patch unapproved due to reproduction test failure or detected regressions.',
     riskLevel: allTestsPassed ? 'low' : 'high',
     concerns: allTestsPassed

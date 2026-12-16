@@ -39,19 +39,28 @@ const IGNORED_FILES = new Set([
 export async function executeInspectProject(
   args: InspectProjectArgs = {}
 ): Promise<InspectProjectResult> {
-  const workspaceRoot = path.resolve(process.cwd());
+  const workspaceRoot = args.workspacePath ? path.resolve(args.workspacePath) : path.resolve(process.cwd());
+  const realRoot = fs.existsSync(workspaceRoot) ? fs.realpathSync(workspaceRoot) : workspaceRoot;
 
   let targetDir = workspaceRoot;
   if (args.subDirectory && typeof args.subDirectory === 'string') {
-    if (args.subDirectory.includes('..')) {
-      throw new Error('Security Error: Path traversal (..) is prohibited.');
+    if (args.subDirectory.includes('\0') || args.subDirectory.includes('..') || path.isAbsolute(args.subDirectory)) {
+      throw new Error('Security Error: Path traversal or absolute path is prohibited.');
     }
     const cleaned = args.subDirectory.replace(/^[/\\]+/, '');
     const resolved = path.resolve(workspaceRoot, cleaned);
-    if (!resolved.startsWith(workspaceRoot)) {
+    if (resolved !== workspaceRoot && !resolved.startsWith(workspaceRoot + path.sep)) {
       throw new Error('Security Error: Target directory outside project root.');
     }
-    if (fs.existsSync(resolved) && fs.statSync(resolved).isDirectory()) {
+    if (fs.existsSync(resolved)) {
+      const lstat = fs.lstatSync(resolved);
+      if (lstat.isSymbolicLink() || !lstat.isDirectory()) {
+        throw new Error('Security Error: Invalid or symlink target directory.');
+      }
+      const realResolved = fs.realpathSync(resolved);
+      if (realResolved !== realRoot && !realResolved.startsWith(realRoot + path.sep)) {
+        throw new Error('Security Error: Resolved target directory outside workspace boundary.');
+      }
       targetDir = resolved;
     }
   }
@@ -65,6 +74,7 @@ export async function executeInspectProject(
     const entries = fs.readdirSync(currentPath, { withFileTypes: true });
 
     for (const entry of entries) {
+      if (entry.isSymbolicLink()) continue;
       const entryName = entry.name;
       const fullPath = path.join(currentPath, entryName);
       const relative = path.relative(workspaceRoot, fullPath);

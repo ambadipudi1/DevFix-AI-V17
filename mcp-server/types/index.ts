@@ -12,6 +12,9 @@ export interface MCPToolRequest {
   tool: string;
   arguments: Record<string, unknown>;
   requesterAgent?: string;
+  userId?: string;
+  requestId?: string;
+  signal?: AbortSignal;
 }
 
 export interface MCPToolResponse<T = any> {
@@ -31,6 +34,8 @@ export interface MCPActivityEvent {
   message: string;
   details?: string;
   durationMs?: number;
+  userId?: string;
+  requestId?: string;
 }
 
 // 1. run_code tool schemas
@@ -128,8 +133,9 @@ export interface RunTestsResult {
   command: string;
   stdout: string;
   stderr: string;
-  exitCode: number;
+  exitCode: number | null;
   executionTimeMs: number;
+  timedOut?: boolean;
   unavailable?: boolean;
   reason?: string;
 }

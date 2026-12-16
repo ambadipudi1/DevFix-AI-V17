@@ -31,8 +31,10 @@ import { executeGetChangeHotspots, getChangeHotspotsDefinition } from './tools/g
 import { executeGetMaintenanceHistory, getMaintenanceHistoryDefinition } from './tools/getMaintenanceHistory';
 
 class DevFixMCPServer {
-  private tools: Map<string, { definition: MCPToolDefinition; handler: (args: any) => Promise<any> }> =
-    new Map();
+  private tools: Map<
+    string,
+    { definition: MCPToolDefinition; handler: (args: any, context?: { signal?: AbortSignal }) => Promise<any> }
+  > = new Map();
   private activityLog: MCPActivityEvent[] = [];
   private readonly maxActivityEntries = 150;
 
@@ -72,7 +74,10 @@ class DevFixMCPServer {
     });
   }
 
-  public registerTool(definition: MCPToolDefinition, handler: (args: any) => Promise<any>) {
+  public registerTool(
+    definition: MCPToolDefinition,
+    handler: (args: any, context?: { signal?: AbortSignal }) => Promise<any>
+  ) {
     this.tools.set(definition.name, { definition, handler });
   }
 
@@ -85,9 +90,22 @@ class DevFixMCPServer {
   }
 
   public async executeTool(request: MCPToolRequest): Promise<MCPToolResponse> {
-    const { tool, arguments: args, requesterAgent = 'UnknownAgent' } = request;
+    const { tool, arguments: args, requesterAgent = 'UnknownAgent', userId, requestId, signal } = request;
     const startTime = performance.now();
     const timeStr = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+
+    if (signal?.aborted) {
+      const abortErr = new Error('Operation cancelled before MCP tool execution.');
+      abortErr.name = 'AbortError';
+      throw abortErr;
+    }
+
+    const safeDetailKeys = args && typeof args === 'object'
+      ? Object.keys(args).filter((k) => !['code', 'patch'].includes(k))
+      : [];
+    const safeSummary = safeDetailKeys.length > 0
+      ? safeDetailKeys.map((k) => `${k}: ${String((args as any)[k]).slice(0, 48)}`).join(', ').slice(0, 120)
+      : 'No parameters';
 
     // Step 1: Record request received
     this.recordActivity({
@@ -97,7 +115,9 @@ class DevFixMCPServer {
       tool,
       action: 'requested',
       message: `${requesterAgent} requested ${tool}`,
-      details: JSON.stringify(args).slice(0, 120),
+      details: safeSummary,
+      ...(userId ? { userId } : {}),
+      ...(requestId ? { requestId } : {}),
     });
 
     const target = this.tools.get(tool);
@@ -110,6 +130,8 @@ class DevFixMCPServer {
         tool,
         action: 'failed',
         message: errMessage,
+        ...(userId ? { userId } : {}),
+        ...(requestId ? { requestId } : {}),
       });
       return {
         success: false,
@@ -120,7 +142,7 @@ class DevFixMCPServer {
     }
 
     try {
-      const result = await target.handler(args || {});
+      const result = await target.handler(args || {}, { signal });
       const durationMs = Math.round(performance.now() - startTime);
       const finishTimeStr = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
 
@@ -136,6 +158,8 @@ class DevFixMCPServer {
           ? `exitCode: ${result.exitCode}, success: ${result.success}`
           : 'Operation succeeded',
         durationMs,
+        ...(userId ? { userId } : {}),
+        ...(requestId ? { requestId } : {}),
       });
 
       return {
@@ -157,6 +181,8 @@ class DevFixMCPServer {
         action: 'failed',
         message: `${tool} execution failed: ${errMsg}`,
         durationMs,
+        ...(userId ? { userId } : {}),
+        ...(requestId ? { requestId } : {}),
       });
 
       return {
@@ -168,8 +194,28 @@ class DevFixMCPServer {
     }
   }
 
-  public getActivityLog(): MCPActivityEvent[] {
-    return [...this.activityLog];
+  public getActivityLog(filter?: {
+    userId?: string;
+    isAdmin?: boolean;
+    requestId?: string;
+  }): MCPActivityEvent[] {
+    if (!filter) {
+      return [];
+    }
+    if (filter.requestId) {
+      return this.activityLog
+        .filter((e) => e.requestId === filter.requestId)
+        .map(({ userId: _u, ...rest }) => rest);
+    }
+    if (filter.isAdmin) {
+      return [...this.activityLog];
+    }
+    if (filter.userId) {
+      return this.activityLog
+        .filter((e) => e.userId === filter.userId)
+        .map(({ userId: _u, ...rest }) => rest);
+    }
+    return [];
   }
 
   public recordActivity(event: MCPActivityEvent) {

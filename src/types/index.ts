@@ -24,6 +24,8 @@ export type ErrorCategory =
   | 'No Obvious Error';
 
 export type DebugStatus = 'error_found' | 'warning' | 'no_error';
+export type VerificationStatus = 'no_candidate' | 'unverified' | 'failed' | 'verified' | 'cancelled';
+export type ApprovalStatus = 'pending' | 'approved' | 'rejected' | 'applied';
 
 export interface DebugProblem {
   title: string;
@@ -87,6 +89,7 @@ export interface MCPToolInfo {
 export interface DebuggingResult {
   language: SupportedLanguage | string;
   status: DebugStatus;
+  verificationStatus?: VerificationStatus;
   summary: string;
   errorTypes: (ErrorCategory | string)[];
   problems: DebugProblem[];
@@ -147,7 +150,7 @@ export interface TestResult {
 export interface ReviewResult {
   approved: boolean;
   disposition?: 'approved' | 'unverified' | 'rejected';
-  verificationStatus?: 'verified' | 'unverified' | 'failed';
+  verificationStatus?: VerificationStatus;
   summary: string;
   remainingIssues: string[];
   recommendations: string[];

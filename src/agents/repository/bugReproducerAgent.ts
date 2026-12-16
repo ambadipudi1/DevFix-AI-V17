@@ -17,8 +17,15 @@ export interface ReproductionResult {
 export async function runBugReproducerAgent(
   repo: RepositoryRecord,
   issueDescription: string,
-  requestId: string = 'repro_req'
+  requestId: string = 'repro_req',
+  signal?: AbortSignal
 ): Promise<ReproductionResult> {
+  if (signal?.aborted) {
+    const err = new Error('Bug reproduction cancelled.');
+    err.name = 'AbortError';
+    throw err;
+  }
+
   const workspaceDir = repo.workspacePath;
 
   const candidateScripts = [
@@ -57,6 +64,9 @@ export async function runBugReproducerAgent(
       timeoutMs: 7000,
     },
     requesterAgent: 'Bug Reproducer Agent',
+    userId: repo.userId,
+    requestId,
+    signal,
   });
 
   const testData = mcpRes.data;

@@ -44,16 +44,26 @@ const ALLOWED_TEST_PREFIXES = [
 
 const SHELL_META_CHARS = /[;&|`$><\n\r\\]/;
 
-export async function executeRunTests(args: RunTestsArgs): Promise<RunTestsResult> {
+export async function executeRunTests(
+  args: RunTestsArgs,
+  context?: { signal?: AbortSignal }
+): Promise<RunTestsResult> {
   const { workspacePath, testCommand = 'npm test', timeoutMs = 8000 } = args;
+  const signal = context?.signal;
+
+  if (signal?.aborted) {
+    const abortErr = new Error('Test execution cancelled.');
+    abortErr.name = 'AbortError';
+    throw abortErr;
+  }
 
   if (!workspacePath || typeof workspacePath !== 'string') {
     throw new Error('workspacePath is required.');
   }
 
   const resolvedDir = path.resolve(workspacePath);
-  if (!fs.existsSync(resolvedDir)) {
-    throw new Error(`Workspace path does not exist: ${workspacePath}`);
+  if (!fs.existsSync(resolvedDir) || fs.lstatSync(resolvedDir).isSymbolicLink() || !fs.statSync(resolvedDir).isDirectory()) {
+    throw new Error(`Workspace path does not exist or is invalid: ${workspacePath}`);
   }
 
   const normalizedCmd = (testCommand || '').trim();
@@ -74,7 +84,7 @@ export async function executeRunTests(args: RunTestsArgs): Promise<RunTestsResul
   // Test mock adapter check
   const mockRunner = ExecutionPolicy.getMockTestRunnerAdapter();
   if (mockRunner) {
-    return mockRunner(resolvedDir, normalizedCmd, timeoutMs);
+    return mockRunner(resolvedDir, normalizedCmd, timeoutMs, signal);
   }
 
   // Gate host test execution unless explicitly opted in
@@ -88,6 +98,7 @@ export async function executeRunTests(args: RunTestsArgs): Promise<RunTestsResul
       stderr: 'Host test execution is disabled by default (read-only diagnosis mode).',
       exitCode: -1,
       executionTimeMs: 0,
+      timedOut: false,
       reason: 'Host test execution disabled by default (ALLOW_UNSAFE_HOST_EXECUTION=false).',
     };
   }
@@ -98,10 +109,11 @@ export async function executeRunTests(args: RunTestsArgs): Promise<RunTestsResul
   const boundedTimeout = Math.min(Math.max(Number(timeoutMs) || 8000, 500), 30000);
   const startTime = Date.now();
 
-  return new Promise<RunTestsResult>((resolve) => {
+  return new Promise<RunTestsResult>((resolve, reject) => {
     let stdout = '';
     let stderr = '';
     let killed = false;
+    let aborted = false;
 
     const sanitizedEnv: NodeJS.ProcessEnv = {
       PATH: process.env.PATH || '/usr/local/bin:/usr/bin:/bin',
@@ -117,6 +129,23 @@ export async function executeRunTests(args: RunTestsArgs): Promise<RunTestsResul
     });
 
     child.stdin?.end();
+
+    const onAbort = () => {
+      aborted = true;
+      clearTimeout(timer);
+      try {
+        child.kill('SIGKILL');
+      } catch {
+        // ignore
+      }
+      const abortErr = new Error('Test execution cancelled by client disconnect.');
+      abortErr.name = 'AbortError';
+      reject(abortErr);
+    };
+
+    if (signal) {
+      signal.addEventListener('abort', onAbort, { once: true });
+    }
 
     const timer = setTimeout(() => {
       killed = true;
@@ -137,6 +166,9 @@ export async function executeRunTests(args: RunTestsArgs): Promise<RunTestsResul
 
     child.on('close', (exitCode) => {
       clearTimeout(timer);
+      if (signal) signal.removeEventListener('abort', onAbort);
+      if (aborted) return;
+
       const duration = Date.now() - startTime;
 
       if (killed) {
@@ -148,6 +180,7 @@ export async function executeRunTests(args: RunTestsArgs): Promise<RunTestsResul
           stderr: (stderr + '\n[Test execution timed out and was killed]').trim(),
           exitCode: -1,
           executionTimeMs: duration,
+          timedOut: true,
         });
       }
 
@@ -159,11 +192,15 @@ export async function executeRunTests(args: RunTestsArgs): Promise<RunTestsResul
         stderr: stderr.trim(),
         exitCode: exitCode ?? 1,
         executionTimeMs: duration,
+        timedOut: false,
       });
     });
 
     child.on('error', (err) => {
       clearTimeout(timer);
+      if (signal) signal.removeEventListener('abort', onAbort);
+      if (aborted) return;
+
       const duration = Date.now() - startTime;
       resolve({
         attempted: true,
@@ -173,6 +210,7 @@ export async function executeRunTests(args: RunTestsArgs): Promise<RunTestsResul
         stderr: `Failed to spawn test runner '${cmd}': ${err.message}`,
         exitCode: 1,
         executionTimeMs: duration,
+        timedOut: false,
       });
     });
   });

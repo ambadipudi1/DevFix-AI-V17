@@ -26,6 +26,9 @@ export const gitStatusDefinition: MCPToolDefinition = {
 export async function executeGitStatus(args: GitStatusArgs): Promise<GitStatusResult> {
   const { workspacePath } = args;
   const resolved = path.resolve(workspacePath);
+  if (!fs.existsSync(resolved) || fs.lstatSync(resolved).isSymbolicLink() || !fs.statSync(resolved).isDirectory()) {
+    throw new Error(`Invalid workspacePath: ${workspacePath}`);
+  }
 
   const hasGit = fs.existsSync(path.join(resolved, '.git'));
   if (!hasGit) {

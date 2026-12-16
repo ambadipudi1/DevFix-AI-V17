@@ -4,8 +4,12 @@ import path from 'path';
 import { fileURLToPath } from 'url';
 import { defineConfig } from 'vite';
 
+import { getAllowedViteHosts } from './server/config/allowedHosts';
+
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
+
+export { getAllowedViteHosts };
 
 export default defineConfig(() => {
   return {
@@ -15,7 +19,14 @@ export default defineConfig(() => {
         '@': path.resolve(__dirname, '.'),
       },
     },
+    build: {
+      outDir: 'dist/client',
+      emptyOutDir: true,
+    },
     server: {
+      host: '0.0.0.0',
+      port: 3000,
+      allowedHosts: getAllowedViteHosts(),
       // HMR is disabled in AI Studio via DISABLE_HMR env var.
       // Do not modify—file watching is disabled to prevent flickering during agent edits.
       hmr: process.env.DISABLE_HMR !== 'true',

@@ -66,8 +66,8 @@ export function evaluateCandidateReview(
     return {
       approved: false,
       disposition: 'rejected',
-      verificationStatus: test.attempted ? (test.success ? 'unverified' : 'failed') : 'unverified',
-      summary: `Source defect remains unresolved in the candidate ("${defectTitle}"); manual fix required.`,
+      verificationStatus: test.attempted && !test.success ? 'failed' : 'no_candidate',
+      summary: `No candidate patch was produced for "${defectTitle}"; manual fix required.`,
       remainingIssues: [defectTitle],
       recommendations: [
         'Apply an explicit targeted fix for the reported defect and verify with unit tests.',
@@ -104,7 +104,7 @@ export function evaluateCandidateReview(
     return {
       approved: false,
       disposition: 'unverified',
-      verificationStatus: 'unverified',
+      verificationStatus: codeUnchanged && analysis.status !== 'no_error' ? 'no_candidate' : 'unverified',
       summary: `${diagLabel}, but candidate verification could not be completed because ${execReason}.`,
       remainingIssues: [`Runtime verification unperformed (${execReason}).`],
       recommendations: [

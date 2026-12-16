@@ -32,11 +32,15 @@ export const generateDiffDefinition: MCPToolDefinition = {
   },
 };
 
+import { RepositoryScanner } from '../../server/repository/repositoryScanner';
+
 export async function executeGenerateDiff(args: GenerateDiffArgs): Promise<GenerateDiffResult> {
   const { workspacePath, originalPath, files } = args;
 
   const resolvedWork = path.resolve(workspacePath);
   const resolvedOrig = path.resolve(originalPath);
+  const realWork = fs.existsSync(resolvedWork) ? fs.realpathSync(resolvedWork) : resolvedWork;
+  const realOrig = fs.existsSync(resolvedOrig) ? fs.realpathSync(resolvedOrig) : resolvedOrig;
 
   const targetFiles: string[] = files && files.length > 0 ? files : getFilesToCompare(resolvedWork);
 
@@ -44,11 +48,33 @@ export async function executeGenerateDiff(args: GenerateDiffArgs): Promise<Gener
   const combinedDiffLines: string[] = [];
 
   for (const relFile of targetFiles) {
-    const origFile = path.join(resolvedOrig, relFile);
-    const workFile = path.join(resolvedWork, relFile);
+    if (!RepositoryScanner.isSafeRelativePath(relFile)) {
+      throw new Error(`Security Violation: Forbidden relative file path '${relFile}' in diff generation.`);
+    }
 
-    const origContent = fs.existsSync(origFile) ? fs.readFileSync(origFile, 'utf8') : '';
-    const workContent = fs.existsSync(workFile) ? fs.readFileSync(workFile, 'utf8') : '';
+    const origFile = path.resolve(resolvedOrig, relFile);
+    const workFile = path.resolve(resolvedWork, relFile);
+
+    if (
+      !origFile.startsWith(resolvedOrig + path.sep) ||
+      !workFile.startsWith(resolvedWork + path.sep)
+    ) {
+      throw new Error(`Security Violation: File path '${relFile}' escapes repository boundary.`);
+    }
+
+    if (
+      (fs.existsSync(origFile) && (fs.lstatSync(origFile).isSymbolicLink() || !fs.realpathSync(origFile).startsWith(realOrig + path.sep))) ||
+      (fs.existsSync(workFile) && (fs.lstatSync(workFile).isSymbolicLink() || !fs.realpathSync(workFile).startsWith(realWork + path.sep)))
+    ) {
+      throw new Error(`Security Violation: Symlink or escaped target rejected for '${relFile}'.`);
+    }
+
+    const origContent = fs.existsSync(origFile) && fs.lstatSync(origFile).isFile()
+      ? fs.readFileSync(origFile, 'utf8')
+      : '';
+    const workContent = fs.existsSync(workFile) && fs.lstatSync(workFile).isFile()
+      ? fs.readFileSync(workFile, 'utf8')
+      : '';
 
     if (origContent === workContent) continue;
 
@@ -70,11 +96,18 @@ function getFilesToCompare(dir: string, baseDir: string = dir): string[] {
 
   const entries = fs.readdirSync(dir, { withFileTypes: true });
   for (const entry of entries) {
-    if (entry.name === 'node_modules' || entry.name === '.git' || entry.name.startsWith('.')) continue;
+    if (
+      entry.isSymbolicLink() ||
+      entry.name === 'node_modules' ||
+      entry.name === '.git' ||
+      entry.name.startsWith('.')
+    ) {
+      continue;
+    }
     const full = path.join(dir, entry.name);
     if (entry.isDirectory()) {
       result.push(...getFilesToCompare(full, baseDir));
-    } else {
+    } else if (entry.isFile()) {
       result.push(path.relative(baseDir, full));
     }
   }

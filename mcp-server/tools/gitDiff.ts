@@ -22,6 +22,9 @@ export const gitDiffDefinition: MCPToolDefinition = {
 export async function executeGitDiff(args: { workspacePath: string }): Promise<{ diff: string; isGitRepo: boolean }> {
   const { workspacePath } = args;
   const resolved = path.resolve(workspacePath);
+  if (!fs.existsSync(resolved) || fs.lstatSync(resolved).isSymbolicLink() || !fs.statSync(resolved).isDirectory()) {
+    throw new Error(`Invalid workspacePath: ${workspacePath}`);
+  }
 
   if (!fs.existsSync(path.join(resolved, '.git'))) {
     return { isGitRepo: false, diff: '' };
