@@ -27,6 +27,9 @@ interface CodeEditorProps {
   onClear: () => void;
   isAnalyzing: boolean;
   activeStep: string;
+  geminiConfigured?: boolean | null;
+  externalAiConsent?: boolean;
+  setExternalAiConsent?: (value: boolean) => void;
 }
 
 const LANGUAGES: SupportedLanguage[] = [
@@ -53,6 +56,9 @@ export const CodeEditor: React.FC<CodeEditorProps> = ({
   onClear,
   isAnalyzing,
   activeStep,
+  geminiConfigured,
+  externalAiConsent = true,
+  setExternalAiConsent,
 }) => {
   const [techCategory, setTechCategory] = useState<'all' | 'python' | 'javascript' | 'html' | 'css'>('all');
   const [showLiveWebPreview, setShowLiveWebPreview] = useState<boolean>(false);
@@ -249,6 +255,18 @@ export const CodeEditor: React.FC<CodeEditorProps> = ({
             placeholder="e.g. Expected average to be 85, but output was NaN, or missing alt attributes in accessibility audit"
             className="w-full bg-[#090d14] border border-slate-700/80 rounded-lg px-3 py-1.5 text-xs text-slate-200 placeholder-slate-500 focus:outline-none focus:ring-1 focus:ring-cyan-500 font-mono"
           />
+          {geminiConfigured && setExternalAiConsent && (
+            <label className="mt-2.5 flex items-center justify-between gap-2 text-[11px] font-mono text-slate-400 cursor-pointer select-none pt-2 border-t border-slate-800/60">
+              <span>Allow sending snippet to external Gemini AI (uncheck for local AST-only analysis)</span>
+              <input
+                type="checkbox"
+                checked={externalAiConsent}
+                onChange={(e) => setExternalAiConsent(e.target.checked)}
+                disabled={isAnalyzing}
+                className="rounded border-slate-600 bg-[#090d14] text-cyan-500 focus:ring-cyan-500/40"
+              />
+            </label>
+          )}
         </div>
       </div>
 

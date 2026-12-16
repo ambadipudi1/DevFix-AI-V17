@@ -285,7 +285,7 @@ app.post(
     };
 
     try {
-      const { language, code, description, testExecution = true, preferredModel } = req.body;
+      const { language, code, description, testExecution = true, preferredModel, externalAiConsent } = req.body;
 
       const finalResult = await runDebugPipeline({
         code,
@@ -293,6 +293,7 @@ app.post(
         description,
         testExecution,
         preferredModel,
+        externalAiConsent,
         requestId,
         userId: req.userId,
         signal: abortController.signal,
@@ -326,6 +327,7 @@ app.post(
           durationMs: duration,
           verificationPassed: resolved.verificationPassed,
           mcpToolsUsed: finalResult.mcpToolsUsed || [],
+          workflowId: finalResult.workflowId,
         });
         (finalResult as any).sessionId = saved.id;
       }
@@ -358,7 +360,7 @@ app.post(
   asyncHandler(async (req, res) => {
     const requestId = req.id || `debug_${Date.now()}`;
     const startTime = Date.now();
-    const { language, code, description, testExecution = true, preferredModel } = req.body;
+    const { language, code, description, testExecution = true, preferredModel, externalAiConsent } = req.body;
 
     const result = await runDebugPipeline({
       code,
@@ -366,6 +368,7 @@ app.post(
       description,
       testExecution,
       preferredModel,
+      externalAiConsent,
       requestId,
       userId: req.userId,
     });
@@ -388,6 +391,7 @@ app.post(
         durationMs: duration,
         verificationPassed: resolved.verificationPassed,
         mcpToolsUsed: result.mcpToolsUsed || [],
+        workflowId: result.workflowId,
       });
       (result as any).sessionId = saved.id;
     }

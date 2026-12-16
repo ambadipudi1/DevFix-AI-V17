@@ -11,6 +11,7 @@ export interface DebugRequestPayload {
   description?: string;
   testExecution?: boolean;
   preferredModel?: string;
+  externalAiConsent?: boolean;
 }
 
 export interface FollowUpRequestPayload {

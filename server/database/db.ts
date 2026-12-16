@@ -14,6 +14,7 @@ import {
   PreventiveRecommendation,
   RecommendationStatus,
 } from '../../src/types/predictionTypes';
+import type { WorkflowState } from '../../src/types';
 
 /**
  * Single-Process JSON Store Semantics:
@@ -60,6 +61,7 @@ export interface DebugSessionRecord {
   durationMs: number;
   verificationPassed: boolean;
   mcpToolsUsed: string[];
+  workflowId?: string;
   createdAt: string;
 }
 
@@ -189,6 +191,7 @@ export interface DatabaseSchema {
   performanceHistory: PerformanceHistoryRecord[];
   changeHotspots: ChangeHotspot[];
   preventiveRecommendations: PreventiveRecommendation[];
+  workflows: WorkflowState[];
 }
 
 export const CURRENT_DB_VERSION = 4;
@@ -211,6 +214,7 @@ export function createEmptySchema(): DatabaseSchema {
     performanceHistory: [],
     changeHotspots: [],
     preventiveRecommendations: [],
+    workflows: [],
   };
 }
 
@@ -243,6 +247,7 @@ export function validateDatabaseSchema(parsed: unknown): DatabaseSchema {
     'performanceHistory',
     'changeHotspots',
     'preventiveRecommendations',
+    'workflows',
   ];
 
   const base = createEmptySchema();
@@ -615,6 +620,48 @@ export class Database {
     return deletedCount;
   }
 
+  // --- Shared Workflow State Operations (strict ownership isolation) ---
+  public saveWorkflowState(state: WorkflowState): WorkflowState {
+    if (!state.userId) {
+      throw new Error('Cannot persist workflow state without an owner userId.');
+    }
+    const cloned: WorkflowState = JSON.parse(JSON.stringify(state));
+    const idx = this.data.workflows.findIndex((w) => w.workflowId === cloned.workflowId);
+    if (idx !== -1) {
+      if (this.data.workflows[idx].userId !== cloned.userId) {
+        throw new Error('Forbidden: workflow state belongs to a different user.');
+      }
+      this.data.workflows[idx] = cloned;
+    } else {
+      this.data.workflows.unshift(cloned);
+      if (this.data.workflows.length > 500) {
+        this.data.workflows.pop();
+      }
+    }
+    this.persist();
+    return cloned;
+  }
+
+  public getWorkflowStateById(
+    workflowId: string,
+    requesterUserId?: string,
+    isAdmin: boolean = false
+  ): WorkflowState | undefined {
+    const match = this.data.workflows.find((w) => w.workflowId === workflowId);
+    if (!match) return undefined;
+    if (isAdmin) return match;
+    if (!requesterUserId || !match.userId || match.userId !== requesterUserId) {
+      return undefined;
+    }
+    return match;
+  }
+
+  public getWorkflowStates(requesterUserId?: string, isAdmin: boolean = false): WorkflowState[] {
+    if (isAdmin) return [...this.data.workflows].slice(0, 100);
+    if (!requesterUserId) return [];
+    return this.data.workflows.filter((w) => w.userId === requesterUserId).slice(0, 100);
+  }
+
   // --- Repository Operations ---
   public saveRepository(repo: any): RepositoryRecord {
     return this.createRepository(repo);
@@ -672,6 +719,7 @@ export class Database {
     this.data.issues = this.data.issues.filter((i) => i.repositoryId !== id);
     this.data.patches = this.data.patches.filter((p) => p.repositoryId !== id);
     this.data.checkpoints = this.data.checkpoints.filter((c) => c.repositoryId !== id);
+    this.data.workflows = this.data.workflows.filter((w) => w.repositoryId !== id);
     this.persist();
     return true;
   }
@@ -1020,6 +1068,7 @@ export class Database {
         totalPatches: this.data.patches.length,
         totalPredictionRuns: this.data.predictionRuns.length,
         totalPreventiveRecommendations: this.data.preventiveRecommendations.length,
+        totalWorkflows: this.data.workflows.length,
       },
       sessions: this.data.sessions.map((s) => ({
         id: s.id,

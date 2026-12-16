@@ -1,65 +1,57 @@
-import { mcpClient } from '../services/mcpClient';
-import { TestResult } from '../types';
+import {
+  AnalysisResult,
+  FixResult,
+  TestResult,
+} from '../types';
+import {
+  CodeRunnerFn,
+  runDeterministicVerificationEngine,
+} from './verification/verificationEngine';
 
 export const TESTER_SYSTEM_INSTRUCTION = `You are the Tester Agent.
 
-Your responsibility is verification.
-Use the available MCP code execution tool (run_code) when supported and permitted by policy.
-
-Inspect:
-- stdout
-- stderr
-- exit code
-- execution availability
-- runtime behavior
+Your responsibility is genuine multi-layered verification:
+1. Run static candidate validation (AST syntax, defect resolution, zero new regressions, API preservation).
+2. Perform automatic test discovery (repository suites or snippet inline assertions).
+3. Generate targeted regression and edge-case tests.
+4. Execute the candidate and generated assertion suite via MCP run_code when permitted by execution policy.
 
 Never fabricate test results.
-Distinguish smoke execution from assertion-based verification.
+Distinguish static readiness, smoke execution, and assertion-based verification clearly.
 Return structured JSON.`;
+
+export interface TesterContext {
+  originalCode?: string;
+  analysis?: AnalysisResult;
+  fix?: FixResult;
+  description?: string;
+  workspacePath?: string;
+  testExecution?: boolean;
+  priorAttemptHashes?: string[];
+  executeCodeFn?: CodeRunnerFn;
+}
 
 export async function runTesterAgent(
   code: string,
   language: string,
   attempt: number = 1,
   toolsUsed?: Set<string>,
-  trace?: { requestId?: string; userId?: string; signal?: AbortSignal }
+  trace?: { requestId?: string; userId?: string; signal?: AbortSignal },
+  context?: TesterContext
 ): Promise<TestResult> {
-  const mcpResult = await mcpClient.runCode(
-    {
-      language,
-      code,
-    },
-    'Tester',
-    trace
-  );
-  toolsUsed?.add('run_code');
-
-  const unavailable = Boolean(mcpResult.unavailable);
-  const attempted = Boolean(mcpResult.attempted) && !unavailable;
-  const success = attempted && Boolean(mcpResult.success);
-
-  const status: TestResult['status'] = unavailable
-    ? 'unavailable'
-    : !attempted
-    ? 'skipped'
-    : success
-    ? 'passed'
-    : 'failed';
-
-  const verificationKind: TestResult['verificationKind'] = attempted ? 'smoke' : 'none';
-
-  return {
-    attempted,
-    success,
-    unavailable,
-    status,
-    verificationKind,
-    stdout: mcpResult.stdout || '',
-    stderr: mcpResult.stderr || '',
-    exitCode: mcpResult.exitCode ?? undefined,
-    executionTime: mcpResult.executionTime,
+  return runDeterministicVerificationEngine({
+    candidateCode: code,
+    originalCode: context?.originalCode ?? code,
+    language,
     attempt,
-    attempts: attempt,
-    reason: mcpResult.reason,
-  };
+    analysis: context?.analysis,
+    fix: context?.fix,
+    description: context?.description,
+    workspacePath: context?.workspacePath,
+    testExecution: context?.testExecution ?? true,
+    priorAttemptHashes: context?.priorAttemptHashes,
+    toolsUsed,
+    trace,
+    executeCodeFn: context?.executeCodeFn,
+  });
 }

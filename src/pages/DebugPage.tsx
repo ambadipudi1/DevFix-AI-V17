@@ -59,6 +59,7 @@ export const DebugPage: React.FC<DebugPageProps> = ({ initialSession, onSessionS
   const [mcpStatus, setMcpStatus] = useState<'Connected' | 'Disconnected' | 'Checking'>('Checking');
   const [mcpToolsCount, setMcpToolsCount] = useState<number>(0);
   const [geminiConfigured, setGeminiConfigured] = useState<boolean | null>(null);
+  const [externalAiConsent, setExternalAiConsent] = useState<boolean>(true);
   const [hostExecutionEnabled, setHostExecutionEnabled] = useState<boolean>(false);
 
   const [isAnalyzing, setIsAnalyzing] = useState(false);
@@ -227,6 +228,7 @@ export const DebugPage: React.FC<DebugPageProps> = ({ initialSession, onSessionS
           code,
           description,
           testExecution,
+          externalAiConsent,
         },
         (updatedTimeline) => {
           if (runIdRef.current === currentRunId) {
@@ -324,12 +326,14 @@ export const DebugPage: React.FC<DebugPageProps> = ({ initialSession, onSessionS
           <Server className={`w-4 h-4 ${mcpStatus === 'Connected' ? 'text-emerald-400' : mcpStatus === 'Checking' ? 'text-slate-400' : 'text-rose-400'}`} />
           <span className="font-semibold text-slate-200">Multi-Agent + MCP Workspace</span>
           <span className="text-slate-500">•</span>
-          <span className={geminiConfigured ? 'text-cyan-300' : 'text-emerald-300'}>
+          <span className={geminiConfigured && externalAiConsent ? 'text-cyan-300' : 'text-emerald-300'}>
             {geminiConfigured === null
               ? 'Checking analyzer engine...'
-              : geminiConfigured
-              ? 'Gemini AI Configured + Static Analyzer'
-              : 'Static Analyzer Active (Offline / No Gemini Key)'}
+              : geminiConfigured && externalAiConsent
+              ? 'Gemini AI + Static AST Analyzer'
+              : geminiConfigured && !externalAiConsent
+              ? 'Local Static AST Only (External AI Disabled)'
+              : 'Static AST Analyzer Active (Offline / No Gemini Key)'}
           </span>
           <span className="text-slate-500">•</span>
           <span className={hostExecutionEnabled ? 'text-amber-300' : 'text-slate-400'}>
@@ -365,6 +369,9 @@ export const DebugPage: React.FC<DebugPageProps> = ({ initialSession, onSessionS
             onClear={handleClear}
             isAnalyzing={isAnalyzing}
             activeStep={activeStep}
+            geminiConfigured={geminiConfigured}
+            externalAiConsent={externalAiConsent}
+            setExternalAiConsent={setExternalAiConsent}
           />
 
           {errorMessage && (

@@ -250,10 +250,17 @@ export const AgentTimeline: React.FC<AgentTimelineProps> = ({
                   )}
 
                   {step.agent === 'Tester' && test && (
-                    <div className="space-y-1">
+                    <div className="space-y-1.5">
                       <span className="text-slate-400 uppercase tracking-wider text-[10px] block">
-                        Execution Status ({test.status || (test.attempted ? (test.success ? 'passed' : 'failed') : 'skipped')}):
+                        Execution Status ({test.status || (test.attempted ? (test.success ? 'passed' : 'failed') : 'skipped')})
+                        {test.staticValidation ? ` • Static Validation: ${test.staticValidation.passed ? 'PASSED' : 'FAILED'}` : ''}:
                       </span>
+                      {test.generatedTests && (
+                        <div className="text-[11px] text-cyan-300">
+                          Generated {test.generatedTests.regressionTests.length} regression &amp;{' '}
+                          {test.generatedTests.edgeCaseTests.length} edge-case test(s)
+                        </div>
+                      )}
                       <div className="bg-[#090d14] p-2 rounded border border-slate-800 text-emerald-300">
                         {test.stdout ? (
                           <pre>{test.stdout}</pre>
@@ -267,9 +274,10 @@ export const AgentTimeline: React.FC<AgentTimelineProps> = ({
                   )}
 
                   {step.agent === 'Reviewer' && review && (
-                    <div className="space-y-1">
+                    <div className="space-y-1.5">
                       <span className="text-slate-400 uppercase tracking-wider text-[10px] block">
-                        Review Disposition:
+                        Independent Review Disposition
+                        {review.riskLevel ? ` • Risk: ${review.riskLevel.toUpperCase()}` : ''}:
                       </span>
                       <p
                         className={`font-semibold ${
@@ -281,12 +289,32 @@ export const AgentTimeline: React.FC<AgentTimelineProps> = ({
                         }`}
                       >
                         {review.approved
-                          ? 'APPROVED (SMOKE VERIFIED)'
+                          ? test?.verificationKind === 'assertion'
+                            ? 'APPROVED (ASSERTION VERIFIED)'
+                            : 'APPROVED (SMOKE VERIFIED)'
                           : review.disposition === 'unverified'
                           ? 'UNVERIFIED (RUNTIME CHECK UNAVAILABLE OR SKIPPED)'
                           : 'REJECTED FOR REVISION'}
                       </p>
-                      <p className="text-slate-300">{review.summary}</p>
+                      <p className="text-slate-300">{review.independentAssessment || review.summary}</p>
+                      {review.auditChecklist && review.auditChecklist.length > 0 && (
+                        <div className="flex flex-wrap gap-1 pt-1">
+                          {review.auditChecklist.map((chk) => (
+                            <span
+                              key={chk.id}
+                              className={`px-1.5 py-0.5 rounded text-[10px] border ${
+                                chk.status === 'pass'
+                                  ? 'bg-emerald-950/70 text-emerald-300 border-emerald-700/50'
+                                  : chk.status === 'fail'
+                                  ? 'bg-rose-950/70 text-rose-300 border-rose-700/50'
+                                  : 'bg-slate-900 text-slate-300 border-slate-700'
+                              }`}
+                            >
+                              {chk.label}: {chk.status.toUpperCase()}
+                            </span>
+                          ))}
+                        </div>
+                      )}
                     </div>
                   )}
                 </div>

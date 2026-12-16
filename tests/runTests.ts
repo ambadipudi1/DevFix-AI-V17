@@ -22,6 +22,9 @@ import { runCicdPipelineTests } from './unit/cicdPipeline.test';
 import { runDebuggingAgentsTests } from './unit/debuggingAgents.test';
 import { runRepairRegressionUnitTests } from './unit/repairRegression.test';
 import { runSecurityAndApiRegressionTests } from './integration/securityAndApiRegression.test';
+import { runWorkflowStateMachineTests } from './unit/workflowStateMachine.test';
+import { runPhaseC2AnalyzerFixerTests } from './unit/phaseC2AnalyzerFixer.test';
+import { runPhaseC3VerificationEngineTests } from './unit/phaseC3VerificationEngine.test';
 
 async function main() {
   console.log('================================================================');
@@ -51,6 +54,9 @@ async function main() {
     { name: 'Integration: Autonomous Repository Workflow (Stage 8)', fn: runRepositoryWorkflowIntegrationTests },
     { name: 'Integration: Predictive Workflow & Recommendation Decisions (Phase 10)', fn: runPredictiveWorkflowIntegrationTests },
     { name: 'Integration: Security, Auth, Ownership & API Regression Suite', fn: runSecurityAndApiRegressionTests },
+    { name: 'Unit: Manager Agent & Shared Workflow State Machine (Phase C1)', fn: runWorkflowStateMachineTests },
+    { name: 'Unit: Intelligent AST Analyzer & Targeted Fixer (Phase C2)', fn: runPhaseC2AnalyzerFixerTests },
+    { name: 'Unit: Verification Engine, Discovery, Generators & Independent Reviewer (Phase C3)', fn: runPhaseC3VerificationEngineTests },
   ];
 
   for (const suite of suites) {

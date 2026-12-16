@@ -22,6 +22,8 @@ import { runTestEngineerAgent, TestVerificationResult } from './testEngineerAgen
 import { runRegressionCheckerAgent, RegressionCheckResult } from './regressionCheckerAgent';
 import { runCodeReviewerAgent, CodeReviewResult } from './codeReviewerAgent';
 import { FileDiff } from '../../../mcp-server/types';
+import { WorkflowState } from '../../types';
+import { createInitialWorkflowState, hashWorkflowSource } from '../workflowStateMachine';
 
 export interface RepositoryWorkflowEvent {
   stage:
@@ -65,6 +67,8 @@ export interface RepositoryWorkflowResult {
   approvalIneligibilityReasons: string[];
   requiresDeveloperApproval: boolean;
   readOnlyMode: boolean;
+  workflowId?: string;
+  workflowState?: WorkflowState;
 }
 
 export class RepositoryOrchestrator {
@@ -107,12 +111,41 @@ export class RepositoryOrchestrator {
       logger.info(`repo_workflow_${stage}`, requestId, { status, title });
     };
 
+    const workflowState = createInitialWorkflowState({
+      requestId,
+      userId: repo.userId,
+      repositoryId: repo.id,
+      programmingLanguage: repo.languages[0] || 'JavaScript',
+      originalCode: `${issueDescription}\n${errorLogs || ''}`,
+      maxAttempts: 3,
+    });
+    const recordWorkflowLog = (
+      agent: WorkflowState['currentAgent'],
+      stage: WorkflowState['currentStage'],
+      eventName: string,
+      message: string,
+      attempt?: number
+    ) => {
+      workflowState.currentAgent = agent;
+      workflowState.currentStage = stage;
+      workflowState.executionLogs.push({
+        id: `rlog_${Date.now()}_${workflowState.executionLogs.length}`,
+        timestamp: new Date().toISOString(),
+        agent,
+        stage,
+        event: eventName,
+        message,
+        ...(attempt !== undefined ? { attempt } : {}),
+      });
+    };
+
     let createdIssueId: string | null = null;
     let checkpointCreated = false;
 
     try {
       // 1. UNDERSTAND: Build context & analyze repository
       this.assertNotAborted(signal);
+      recordWorkflowLog('Analyzer', 'analyze', 'repo_understand_start', 'Indexing repository architecture.');
       emit('understand', 'running', 'Repository Analyst', 'Indexing repository architecture and identifying modules...');
       tracer.stepStart(requestId, 'Repository Analyst', 'Repository Analyst Agent');
       const context = await ProjectContextEngine.buildContext(repo, issueDescription, errorLogs);
@@ -158,6 +191,26 @@ export class RepositoryOrchestrator {
       const rootCause = await runRootCauseAnalyzerAgent(ai, context, reproduction, issueDescription);
       tracer.stepEnd(requestId, 'Root Cause Analyzer', 'success');
       emit('analyze', 'success', 'Root Cause Identified', rootCause.rootCause, rootCause);
+
+      workflowState.findings = {
+        status: 'error_found',
+        summary: analysis.summary,
+        errorTypes: [reproduction.failedAsExpected ? 'ReproducedFailure' : 'StaticFinding'],
+        problems: rootCause.affectedFiles.map((file) => ({
+          title: `Impacted module: ${file}`,
+          description: rootCause.rootCause,
+          severity: 'high',
+          line: null,
+        })),
+        recommendations: [rootCause.suggestedRepairStrategy],
+      };
+      workflowState.rootCause = {
+        summary: rootCause.rootCause,
+        errorTypes: workflowState.findings.errorTypes,
+        affectedLines: [],
+        recommendations: [rootCause.suggestedRepairStrategy],
+      };
+      recordWorkflowLog('Analyzer', 'analyze', 'repo_root_cause', rootCause.rootCause);
 
       db.updateIssue(issue.id, {
         rootCause: {
@@ -211,9 +264,23 @@ export class RepositoryOrchestrator {
       // Compute immutable snapshot hashes of original source and candidate workspace before storing patch
       const sourceSnapshotHash = WorkspaceManager.computeSnapshotHash(repo.originalPath, changedFiles);
       const candidateSnapshotHash = WorkspaceManager.computeSnapshotHash(repo.workspacePath, changedFiles);
+      workflowState.attemptCount = 1;
+      workflowState.originalSourceHash = sourceSnapshotHash;
+      workflowState.candidateSourceHash = candidateSnapshotHash;
+      workflowState.candidatePatches.push({
+        attempt: 1,
+        candidateSourceHash: candidateSnapshotHash,
+        correctedCode: patchFiles.map((pf) => `// ${pf.file}\n${pf.newContent}`).join('\n'),
+        changes: changedFiles,
+        explanation: plan.summary,
+        deduplicated: false,
+        createdAt: new Date().toISOString(),
+      });
+      recordWorkflowLog('Fixer', 'fix', 'repo_patch_prepared', `Modified ${changedFiles.length} file(s) in isolated workspace.`, 1);
 
       // 7. TEST: Verify reproduction command (if execution enabled/mocked)
       this.assertNotAborted(signal);
+      recordWorkflowLog('Tester', 'test', 'repo_test_start', 'Evaluating reproduction and regression verification.', 1);
       emit('test', 'running', 'Test Engineer', 'Evaluating reproduction verification...');
       tracer.stepStart(requestId, 'Test Engineer', 'Test Engineer Agent');
       const verification = await runTestEngineerAgent(repo, reproduction.command, requestId, signal);
@@ -240,6 +307,28 @@ export class RepositoryOrchestrator {
         regression
       );
 
+      workflowState.testEvidence.push({
+        attempt: 1,
+        candidateSourceHash: candidateSnapshotHash,
+        attempted: Boolean(verification.attempted || regression.attempted),
+        success: Boolean(verification.success && regression.success),
+        unavailable: Boolean(verification.unavailable || regression.unavailable),
+        status:
+          verification.unavailable || regression.unavailable
+            ? 'unavailable'
+            : verification.success && regression.success
+            ? 'passed'
+            : 'failed',
+        verificationKind: regression.attempted ? 'assertion' : verification.attempted ? 'smoke' : 'none',
+        stdout: regression.stdout || verification.output || '',
+        stderr: regression.stderr || '',
+        exitCode: regression.exitCode ?? verification.exitCode,
+        executionTime: regression.executionTime,
+        timedOut: regression.timedOut,
+        reason: regression.verdict || verification.summary,
+        timestamp: new Date().toISOString(),
+      });
+
       // 9. GENERATE DIFF: Compute unified diff comparing original vs workspace
       this.assertNotAborted(signal);
       const diffRes = await mcpServer.executeTool({
@@ -258,6 +347,7 @@ export class RepositoryOrchestrator {
 
       // 10. REVIEW: Code Reviewer evaluates diff and test evidence
       this.assertNotAborted(signal);
+      recordWorkflowLog('Reviewer', 'review', 'repo_review_start', 'Auditing diff and verification evidence.', 1);
       emit('review', 'running', 'Code Reviewer', 'Auditing diff, security boundaries, and verification evidence...');
       tracer.stepStart(requestId, 'Code Reviewer', 'Code Reviewer Agent');
       const review = await runCodeReviewerAgent(ai, diffData.diffs, verification, regression);
@@ -411,8 +501,36 @@ export class RepositoryOrchestrator {
             : 'Candidate patch has been verified with passing reproduction and regression assertions. Click [Approve & Apply Patch] to write to source.'
           : 'Candidate patch failed reproduction verification, regression assertions, or code review.';
 
+      workflowState.verificationStatus = verificationStatus;
+      workflowState.reviewDecision = {
+        approved: Boolean(review.approved && isVerified),
+        changeRequested: !Boolean(review.approved && isVerified) && !executionUnavailable,
+        disposition: Boolean(review.approved && isVerified)
+          ? 'approved'
+          : executionUnavailable || verificationStatus === 'unverified'
+          ? 'unverified'
+          : 'rejected',
+        verificationStatus,
+        summary: review.summary,
+        remainingIssues: review.concerns,
+        recommendations: review.recommendations,
+      };
+      workflowState.originalSourceHash = effectiveSourceHash || hashWorkflowSource(issueDescription);
+      workflowState.candidateSourceHash = effectiveCandidateHash || workflowState.originalSourceHash;
+      workflowState.completedAt = new Date().toISOString();
+      recordWorkflowLog('Manager', 'completed', 'repo_workflow_completed', completionSummary, 1);
+
+      if (repo.userId) {
+        try {
+          db.saveWorkflowState(workflowState);
+        } catch {
+          // non-fatal persistence fallback
+        }
+      }
+
       emit('completed', isVerified ? 'success' : 'failed', completionTitle, completionSummary, {
         patchId: patchRecord.id,
+        workflowId: workflowState.workflowId,
         verificationStatus,
         approvalStatus,
         approvalEligible: eligibility.eligible,
@@ -441,9 +559,35 @@ export class RepositoryOrchestrator {
         approvalIneligibilityReasons: eligibility.reasons,
         requiresDeveloperApproval: true,
         readOnlyMode,
+        workflowId: workflowState.workflowId,
+        workflowState,
       };
     } catch (err: any) {
       if (err?.name === 'AbortError' || signal?.aborted) {
+        workflowState.cancellationStatus = {
+          cancelled: true,
+          reason: 'Repository diagnosis was cancelled by client disconnect.',
+          cancelledAt: new Date().toISOString(),
+          cancelledByAgent: workflowState.currentAgent,
+        };
+        workflowState.verificationStatus = 'cancelled';
+        workflowState.currentStage = 'cancelled';
+        workflowState.completedAt = new Date().toISOString();
+        workflowState.errors.push({
+          timestamp: workflowState.completedAt,
+          agent: workflowState.currentAgent,
+          stage: 'cancelled',
+          code: 'WORKFLOW_CANCELLED',
+          message: 'Repository diagnosis cancelled by client disconnect.',
+          recoverable: false,
+        });
+        if (repo.userId) {
+          try {
+            db.saveWorkflowState(workflowState);
+          } catch {
+            // ignore
+          }
+        }
         if (checkpointCreated) {
           try {
             WorkspaceManager.rollback(repo.id);
@@ -457,6 +601,24 @@ export class RepositoryOrchestrator {
         tracer.finishTrace(requestId, 'error', undefined, 'Cancelled by client');
         emit('error', 'failed', 'Diagnosis Cancelled', 'Repository diagnosis was cancelled by client disconnect.');
       } else {
+        workflowState.verificationStatus = 'failed';
+        workflowState.currentStage = 'failed';
+        workflowState.completedAt = new Date().toISOString();
+        workflowState.errors.push({
+          timestamp: workflowState.completedAt,
+          agent: workflowState.currentAgent,
+          stage: 'failed',
+          code: 'WORKFLOW_ERROR',
+          message: err?.message || 'Workflow error',
+          recoverable: false,
+        });
+        if (repo.userId) {
+          try {
+            db.saveWorkflowState(workflowState);
+          } catch {
+            // ignore
+          }
+        }
         tracer.finishTrace(requestId, 'error', undefined, err?.message || 'Workflow error');
       }
       throw err;

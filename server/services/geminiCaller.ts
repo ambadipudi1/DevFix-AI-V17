@@ -157,8 +157,18 @@ export function classifyGeminiError(err: any): {
   };
 }
 
-async function withTimeout<T>(promise: Promise<T>, timeoutMs: number): Promise<T> {
+function createAbortError(message = 'Gemini request cancelled by caller.'): Error {
+  const err = new Error(message);
+  err.name = 'AbortError';
+  return err;
+}
+
+async function withTimeout<T>(promise: Promise<T>, timeoutMs: number, signal?: AbortSignal): Promise<T> {
+  if (signal?.aborted) {
+    throw createAbortError();
+  }
   let timer: ReturnType<typeof setTimeout> | undefined;
+  let onAbort: (() => void) | undefined;
   try {
     return await Promise.race([
       promise,
@@ -166,10 +176,17 @@ async function withTimeout<T>(promise: Promise<T>, timeoutMs: number): Promise<T
         timer = setTimeout(() => {
           reject(new Error(`Gemini request timed out after ${timeoutMs}ms`));
         }, timeoutMs);
+        if (signal) {
+          onAbort = () => reject(createAbortError());
+          signal.addEventListener('abort', onAbort, { once: true });
+        }
       }),
     ]);
   } finally {
     if (timer) clearTimeout(timer);
+    if (signal && onAbort) {
+      signal.removeEventListener('abort', onAbort);
+    }
   }
 }
 
@@ -185,8 +202,12 @@ export async function callGeminiWithRetry(
   maxRetries = 2,
   requestId = 'gemini_call',
   agentName = 'GeminiCaller',
-  timeoutMs = DEFAULT_TIMEOUT_MS
+  timeoutMs = DEFAULT_TIMEOUT_MS,
+  signal?: AbortSignal
 ): Promise<any> {
+  if (signal?.aborted) {
+    throw createAbortError();
+  }
   const allowMockInTest =
     config.nodeEnv !== 'production' && Boolean((ai as any)?.__allowMockInTest);
 
@@ -217,6 +238,9 @@ export async function callGeminiWithRetry(
   let lastErr: any;
 
   for (let attempt = 0; attempt <= boundedRetries; attempt++) {
+    if (signal?.aborted) {
+      throw createAbortError();
+    }
     try {
       logger.info('gemini_request_start', requestId, {
         agent: agentName,
@@ -226,7 +250,7 @@ export async function callGeminiWithRetry(
       });
 
       const callParams = { ...params, model: currentModel };
-      const response = await withTimeout(ai.models.generateContent(callParams), boundedTimeout);
+      const response = await withTimeout(ai.models.generateContent(callParams), boundedTimeout, signal);
       const responseText = typeof response?.text === 'string' ? response.text : '';
 
       if (!responseText.trim()) {
@@ -245,6 +269,9 @@ export async function callGeminiWithRetry(
 
       return response;
     } catch (err: any) {
+      if (err?.name === 'AbortError' || signal?.aborted) {
+        throw createAbortError();
+      }
       const classification = classifyGeminiError(err);
       lastErr = err;
       err.failureKind = classification.kind;
@@ -288,7 +315,28 @@ export async function callGeminiWithRetry(
         });
         const baseDelay = 500 * Math.pow(2, attempt);
         const jitter = Math.floor(Math.random() * 200);
-        await new Promise((resolve) => setTimeout(resolve, baseDelay + jitter));
+        await new Promise((resolve, reject) => {
+          const timer = setTimeout(() => {
+            cleanup();
+            resolve(undefined);
+          }, baseDelay + jitter);
+          const onAbort = () => {
+            clearTimeout(timer);
+            cleanup();
+            reject(createAbortError());
+          };
+          const cleanup = () => {
+            if (signal) signal.removeEventListener('abort', onAbort);
+          };
+          if (signal) {
+            if (signal.aborted) {
+              clearTimeout(timer);
+              reject(createAbortError());
+              return;
+            }
+            signal.addEventListener('abort', onAbort, { once: true });
+          }
+        });
         continue;
       }
 

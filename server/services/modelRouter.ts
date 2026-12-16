@@ -22,7 +22,8 @@ export class ModelRouter {
     _code: string,
     _language: string,
     preferredModel?: string,
-    requestId: string = 'route_req'
+    requestId: string = 'route_req',
+    externalAiConsent: boolean = true
   ): RouteDecision {
     const normalizedPref = (preferredModel || '').trim();
 
@@ -43,15 +44,19 @@ export class ModelRouter {
       };
     }
 
-    if (normalizedPref === 'staticAnalysis') {
+    if (normalizedPref === 'staticAnalysis' || externalAiConsent === false) {
+      const reason =
+        externalAiConsent === false
+          ? 'External AI consent not granted; running local deterministic Static Analyzer.'
+          : 'Selected by user configuration (Deterministic Static Analyzer)';
       logger.info('model_route_decision', requestId, {
         decision: 'staticAnalysis',
-        reason: 'User selected static analysis',
+        reason,
       });
       metrics.recordAiRequest('staticFallback', 0);
       return {
         target: 'staticAnalysis',
-        reason: 'Selected by user configuration (Deterministic Static Analyzer)',
+        reason,
         isFallback: false,
         engineModel: 'static-analyzer-v1',
       };

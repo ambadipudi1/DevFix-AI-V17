@@ -60,31 +60,118 @@ Return JSON:
     }
   }
 
-  // Canonical Section 38 Heuristic Fallback
-  const lowerOutput = reproduction.output.toLowerCase();
-  const lowerDesc = issueDescription.toLowerCase();
+  // Genuine Static / AST Root Cause Analysis (zero hardcoded repo filenames or predetermined fixes)
+  const combinedSignals = `${reproduction.output}\n${issueDescription}`;
+  const lowerSignals = combinedSignals.toLowerCase();
 
-  if (lowerOutput.includes('500') || lowerDesc.includes('empty email') || lowerDesc.includes('500')) {
+  // 1. Inspect Python files using AST analyzer if present
+  const pyFiles = context.relevantFiles.filter((rf) => rf.path.endsWith('.py'));
+  for (const pyFile of pyFiles) {
+    const { analyzePythonWithAst } = await import('../analysis/pythonAstAnalyzer');
+    const astOut = analyzePythonWithAst(pyFile.content, {
+      filePath: pyFile.path,
+      description: [issueDescription, reproduction.output].filter(Boolean).join('\n'),
+    });
+    if (astOut.findings.length > 0) {
+      const top = astOut.findings[0];
+      return {
+        rootCause: top.rootCause.whatIsWrong,
+        evidence: top.evidence,
+        affectedFiles: [pyFile.path],
+        suggestedRepairStrategy: top.suggestedRepair,
+      };
+    }
+  }
+
+  // 2. Inspect JS/TS route or handler files for unvalidated inputs referenced in reproduction output / issue description
+  const candidateFiles: Array<{
+    path: string;
+    evidence: string[];
+    paramName?: string;
+    fnName?: string;
+    calleeName?: string;
+    score: number;
+  }> = [];
+
+  for (const rf of context.relevantFiles) {
+    let score = 0;
+    const evidence: string[] = [];
+
+    // Check explicit path or basename reference in stack trace / description
+    const baseName = rf.path.split('/').pop() || rf.path;
+    if (lowerSignals.includes(rf.path.toLowerCase()) || lowerSignals.includes(baseName.toLowerCase())) {
+      score += 3;
+      evidence.push(`File "${rf.path}" referenced in reproduction/issue context`);
+    }
+
+    // Inspect destructured req.body / req.query fields passed without validation to service calls
+    const destructMatch = rf.content.match(/const\s+\{\s*([a-zA-Z0-9_,\s]+)\s*\}\s*=\s*req\.(body|query|params)\b/);
+    if (destructMatch) {
+      const params = destructMatch[1]
+        .split(',')
+        .map((p) => p.trim().split(/[:=]/)[0].trim())
+        .filter(Boolean);
+      const fnMatch = rf.content.match(/(?:async\s+)?function\s+([a-zA-Z0-9_]+)\s*\(/);
+      const fnName = fnMatch?.[1] || 'handler';
+
+      for (const p of params) {
+        if (lowerSignals.includes(p.toLowerCase())) {
+          const callMatch = rf.content.match(
+            new RegExp(`([a-zA-Z0-9_]+)\\(\\s*${p}\\s*(?:,|\\))`)
+          );
+          const hasGuard = new RegExp(`if\\s*\\(\\s*!${p}\\b`).test(rf.content);
+          if (!hasGuard) {
+            score += 5;
+            evidence.push(
+              `Parameter "${p}" extracted from req.${destructMatch[2]} in ${fnName}() lacks validation before downstream call${callMatch ? ` to ${callMatch[1]}()` : ''}`
+            );
+            candidateFiles.push({
+              path: rf.path,
+              evidence,
+              paramName: p,
+              fnName,
+              calleeName: callMatch?.[1],
+              score,
+            });
+          }
+        }
+      }
+    }
+
+    if (score > 0 && !candidateFiles.some((c) => c.path === rf.path)) {
+      candidateFiles.push({ path: rf.path, evidence, score });
+    }
+  }
+
+  candidateFiles.sort((a, b) => b.score - a.score);
+  const topMatch = candidateFiles[0];
+
+  if (topMatch && topMatch.paramName) {
+    const p = topMatch.paramName;
     return {
-      rootCause:
-        'Missing input validation in login route handler: empty or undefined email values are passed directly to database lookup, causing unhandled exception and HTTP 500 response.',
+      rootCause: `Missing input validation in ${topMatch.fnName || 'handler'} (${topMatch.path}): empty or undefined "${p}" is passed directly${topMatch.calleeName ? ` to ${topMatch.calleeName}` : ''}, leading to an unhandled error.`,
       evidence: [
-        'Reproduction test triggered unhandled error when calling findUserByEmail with empty string',
-        'Database lookup explicitly requires non-empty email string',
-        'Route handler lacks defensive validation check before dispatching service query',
+        ...topMatch.evidence,
+        ...(reproduction.output ? [`Reproduction output: ${reproduction.output.trim().slice(0, 160)}`] : []),
       ],
-      affectedFiles: ['src/routes/auth.js', 'src/routes/auth.ts'].filter((p) =>
-        context.relevantFiles.some((rf) => rf.path.includes('auth'))
-      ),
-      suggestedRepairStrategy:
-        'Add early defensive check: if (!email || !email.trim()) return res.status(400).json({ error: "Email is required" });',
+      affectedFiles: [topMatch.path],
+      suggestedRepairStrategy: `Add early guard for "${p}" returning HTTP 400 when missing or empty before calling ${topMatch.calleeName || 'service layer'}.`,
     };
   }
 
+  const fallbackFiles = topMatch
+    ? [topMatch.path]
+    : context.relevantFiles[0]?.path
+    ? [context.relevantFiles[0].path]
+    : [];
+
   return {
-    rootCause: `Detected logic discrepancy in ${context.relevantFiles[0]?.path || 'source code'}: input constraints are violated prior to underlying module execution.`,
-    evidence: [reproduction.output.slice(0, 140)],
-    affectedFiles: [context.relevantFiles[0]?.path || 'src/routes/auth.js'],
-    suggestedRepairStrategy: 'Verify input parameters and boundary checks before invocation.',
+    rootCause: `Detected failure in ${fallbackFiles[0] || 'analyzed source'}: ${reproduction.output.trim().split('\n')[0] || issueDescription}`,
+    evidence: [
+      ...(topMatch?.evidence || []),
+      ...(reproduction.output ? [reproduction.output.trim().slice(0, 180)] : []),
+    ],
+    affectedFiles: fallbackFiles,
+    suggestedRepairStrategy: 'Validate inputs and boundary conditions before downstream calls.',
   };
 }

@@ -20,23 +20,29 @@ export function runPatchPlannerAgent(
 ): PatchPlan {
   const targetFiles = rootCause.affectedFiles.length > 0
     ? rootCause.affectedFiles
-    : [context.relevantFiles[0]?.path || 'src/routes/auth.js'];
+    : context.relevantFiles[0]?.path
+    ? [context.relevantFiles[0].path]
+    : [];
+
+  const strategy = rootCause.suggestedRepairStrategy || 'Apply targeted minimal repair based on root cause.';
 
   const operations: PatchOperationPlan[] = targetFiles.map((file) => ({
     file,
     operation: 'modify',
-    description: `Add defensive input validation for required fields to prevent unhandled database exceptions.`,
+    description: `${strategy} Target: ${file}`,
   }));
 
   return {
     targetFiles,
-    summary: `Plan to modify ${targetFiles.join(', ')}: implement early request validation and return HTTP 400 Bad Request for empty or missing inputs.`,
+    summary:
+      targetFiles.length > 0
+        ? `Plan to modify ${targetFiles.join(', ')}: ${strategy}`
+        : `No target files identified in workspace context (${strategy}).`,
     operations,
     verificationCriteria: [
-      'Reproduction script returns HTTP 400 Bad Request with exit code 0',
-      'Valid credential logins continue to succeed (HTTP 200)',
-      'Unknown credentials continue to return HTTP 401',
-      'Zero test regressions introduced',
+      'Reproduction check exits cleanly (exit code 0) after targeted repair',
+      'Existing suite passes without regressions',
+      'Minimal surgical diff confined to affected files',
     ],
   };
 }

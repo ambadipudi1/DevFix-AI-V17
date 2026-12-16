@@ -17,7 +17,8 @@ export async function callGeminiWithRetry(
   maxRetries = 2,
   requestId = 'agent_call',
   agentName = 'Agent',
-  timeoutMs?: number
+  timeoutMs?: number,
+  signal?: AbortSignal
 ): Promise<any> {
-  return serverCallGemini(ai, params, maxRetries, requestId, agentName, timeoutMs);
+  return serverCallGemini(ai, params, maxRetries, requestId, agentName, timeoutMs, signal);
 }

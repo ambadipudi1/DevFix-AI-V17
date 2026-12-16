@@ -23,6 +23,8 @@
   },
   "dependencies": {
     "@google/genai": "^2.4.0",
+    "@lezer/common": "^1.5.7",
+    "@lezer/python": "^1.1.22",
     "@modelcontextprotocol/sdk": "^1.31.0",
     "@tailwindcss/vite": "^4.3.3",
     "@types/adm-zip": "^0.5.8",

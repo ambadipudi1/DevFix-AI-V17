@@ -45,12 +45,28 @@ export async function runBugReproducerAgent(
   }
 
   if (!chosenCommand) {
+    for (const testDirName of ['tests', 'test']) {
+      const testDir = path.join(workspaceDir, testDirName);
+      if (fs.existsSync(testDir)) {
+        const entries = fs.readdirSync(testDir).filter((f) => /\.(test\.)?(js|mjs|py)$/i.test(f));
+        if (entries.length > 0) {
+          const first = entries[0];
+          chosenCommand = first.endsWith('.py')
+            ? `python3 ${testDirName}/${first}`
+            : `node ${testDirName}/${first}`;
+          break;
+        }
+      }
+    }
+  }
+
+  if (!chosenCommand) {
     if (fs.existsSync(path.join(workspaceDir, 'package.json'))) {
       chosenCommand = 'npm test';
     } else if (fs.existsSync(path.join(workspaceDir, 'requirements.txt'))) {
       chosenCommand = 'pytest';
     } else {
-      chosenCommand = 'node tests/auth.test.js';
+      chosenCommand = 'pytest';
     }
   }
 

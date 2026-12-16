@@ -68,45 +68,52 @@ Return JSON:
       }
     }
 
-    // Canonical Section 38 Repair
-    if (op.file.includes('auth') && existingContent.includes('handleLogin')) {
-      const fixedAuth = `import { findUserByEmail } from '../services/authService.js';
-
-export async function handleLogin(req, res) {
-  try {
-    const { email, password } = req.body || {};
-
-    // Validate email presence and non-empty constraint
-    if (!email || typeof email !== 'string' || !email.trim()) {
-      return res.status(400).json({ success: false, error: 'Email is required and cannot be empty.' });
-    }
-
-    const user = await findUserByEmail(email);
-
-    if (!user) {
-      return res.status(401).json({ success: false, error: 'Invalid credentials.' });
-    }
-
-    return res.status(200).json({ success: true, user: { id: user.id, email: user.email, name: user.name } });
-  } catch (err) {
-    return res.status(500).json({ success: false, error: err.message });
-  }
-}
-`;
+    // Generic deterministic targeted patching (Python AST engine + minimal JS/TS guard insertion)
+    if (op.file.endsWith('.py') && existingContent) {
+      const { StaticAnalyzerFallback } = await import('../../../server/services/staticAnalyzer');
+      const staticRes = StaticAnalyzerFallback.analyze('Python', existingContent, op.description);
       results.push({
         file: op.file,
         operation: 'modify',
-        newContent: fixedAuth,
-        explanation: 'Added defensive validation checking for empty/undefined email before database lookup, returning HTTP 400 Bad Request.',
+        newContent: staticRes.correctedCode || existingContent,
+        explanation: staticRes.changes.join('; ') || 'Python AST inspection completed.',
       });
-    } else {
-      results.push({
-        file: op.file,
-        operation: 'modify',
-        newContent: existingContent,
-        explanation: 'Maintained file integrity with validated boundaries.',
-      });
+      continue;
     }
+
+    // Generic minimal guard insertion when plan identifies a missing early guard on a req.body/query param
+    const paramMatch = op.description.match(/early guard for "([a-zA-Z0-9_]+)"/i);
+    if (paramMatch && existingContent) {
+      const param = paramMatch[1];
+      const capParam = param.charAt(0).toUpperCase() + param.slice(1);
+      const destructLineRe = new RegExp(
+        `^([ \\t]*)(const\\s+\\{[^}]*\\b${param}\\b[^}]*\\}\\s*=\\s*req\\.(?:body|query|params)[^;]*;?)`,
+        'm'
+      );
+      const m = existingContent.match(destructLineRe);
+      if (m && !new RegExp(`if\\s*\\(\\s*!${param}\\b`).test(existingContent)) {
+        const indent = m[1] || '';
+        const guard =
+          `\n\n${indent}if (!${param} || typeof ${param} !== 'string' || !${param}.trim()) {\n` +
+          `${indent}  return res.status(400).json({ success: false, error: '${capParam} is required and cannot be empty.' });\n` +
+          `${indent}}`;
+        const updated = existingContent.replace(destructLineRe, `${m[1]}${m[2]}${guard}`);
+        results.push({
+          file: op.file,
+          operation: 'modify',
+          newContent: updated,
+          explanation: `Inserted surgical input validation guard for "${param}" returning HTTP 400 when missing or empty.`,
+        });
+        continue;
+      }
+    }
+
+    results.push({
+      file: op.file,
+      operation: 'modify',
+      newContent: existingContent,
+      explanation: 'No safe deterministic automated rewrite available for this file; preserved original source.',
+    });
   }
 
   return results;

@@ -1,7 +1,6 @@
-import fs from 'fs';
-import path from 'path';
 import { mcpServer } from '../../../mcp-server/server';
 import { RepositoryRecord } from '../../../server/database/db';
+import { discoverRepositoryTests } from '../verification/testDiscovery';
 
 export interface RegressionCheckResult {
   attempted: boolean;
@@ -111,16 +110,8 @@ export async function runRegressionCheckerAgent(
 
   const workspaceDir = repo.workspacePath;
 
-  let cmd = suiteCommand;
-  if (fs.existsSync(path.join(workspaceDir, 'tests', 'auth.test.js'))) {
-    cmd = 'node tests/auth.test.js';
-  } else if (!cmd) {
-    if (fs.existsSync(path.join(workspaceDir, 'package.json'))) {
-      cmd = 'npm test';
-    } else {
-      cmd = 'node tests/auth.test.js';
-    }
-  }
+  const discovery = discoverRepositoryTests(workspaceDir, suiteCommand);
+  const cmd = discovery.recommendedCommand || suiteCommand || 'npm test';
 
   const mcpRes = await mcpServer.executeTool({
     tool: 'run_tests',
