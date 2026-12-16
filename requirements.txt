@@ -1,0 +1,15 @@
+# ==============================================================================
+# DevFix AI Platform — Optional Python Transformer Lab Dependencies
+# ==============================================================================
+# NOTE: Optional for core Node.js/React application operation.
+# The web platform, static analyzer, API routes, and Transformer Lab simulation
+# mode run without PyTorch or Python dependencies installed.
+#
+# Install only if you want real local PyTorch tensor training in Transformer Lab:
+#   python3 -m venv .venv && source .venv/bin/activate
+#   pip install torch --index-url https://download.pytorch.org/whl/cpu
+#   pip install -r requirements.txt
+# ==============================================================================
+torch>=2.0.0
+numpy>=1.24.0
+matplotlib>=3.7.0

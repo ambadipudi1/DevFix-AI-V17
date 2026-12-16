@@ -1,0 +1,23 @@
+# ==============================================================================
+# DevFix AI Platform — Optional Render Blueprint Infrastructure Specification
+# Docs: https://render.com/docs/blueprint-spec
+# Hosted deployment is optional; the application runs standalone locally or via Docker.
+# ==============================================================================
+services:
+  - type: web
+    name: devfix-ai-platform
+    runtime: docker
+    plan: free
+    region: oregon
+    dockerfilePath: ./Dockerfile
+    healthCheckPath: /api/health
+    autoDeploy: false
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: PORT
+        value: 3000
+      - key: JWT_SECRET
+        sync: false
+      - key: GEMINI_API_KEY
+        sync: false

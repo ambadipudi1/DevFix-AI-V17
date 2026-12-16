@@ -1,0 +1,143 @@
+name: DevFix AI — Continuous Integration & Optional Deployment Pipeline
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  ci-validate:
+    name: CI — Clean Install, Tests, Build & HTTP Smoke Checks
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: 1. Checkout Source Code
+        uses: actions/checkout@v4
+
+      - name: 2. Set up Node.js 22 with npm cache
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - name: 3. Install Node Dependencies deterministically (npm ci)
+        run: npm ci --ignore-scripts
+
+      # Optional Python Transformer Lab dependency install (enable via repository variable INSTALL_PYTHON_LAB=true)
+      - name: 4. Optional Python Lab Setup
+        if: vars.INSTALL_PYTHON_LAB == 'true'
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: 'pip'
+
+      - name: 4b. Install Optional Python Dependencies
+        if: vars.INSTALL_PYTHON_LAB == 'true'
+        run: |
+          python3 -m pip install --upgrade pip
+          pip install --no-cache-dir torch --index-url https://download.pytorch.org/whl/cpu
+          pip install --no-cache-dir -r requirements.txt
+
+      - name: 5. Run Linting & TypeScript Type Checking
+        run: |
+          npm run lint
+          npm run typecheck
+
+      - name: 6. Run Unit & Integration Test Suites
+        run: |
+          npm run test:unit
+          npm run test:integration
+
+      - name: 7. Build Production Frontend & Backend Bundles
+        run: npm run build
+
+      - name: 8. Built-Server Production HTTP Smoke Checks
+        env:
+          NODE_ENV: production
+          PORT: 3000
+          JWT_SECRET: ci_ephemeral_test_secret_at_least_32_characters_long
+          DATABASE_PATH: /tmp/devfix-ci.json
+        run: |
+          node dist/server.js &
+          SERVER_PID=$!
+          trap "kill $SERVER_PID 2>/dev/null || true" EXIT
+
+          for i in $(seq 1 30); do
+            if curl -fsS http://127.0.0.1:3000/api/health >/dev/null 2>&1; then
+              break
+            fi
+            sleep 1
+          done
+
+          echo "Checking /api/health returns JSON..."
+          HEALTH_HEADERS=$(curl -sS -D - -o /tmp/health.json http://127.0.0.1:3000/api/health)
+          echo "$HEALTH_HEADERS" | grep -qi "content-type: application/json"
+          grep -q '"status"' /tmp/health.json
+
+          echo "Checking / returns HTML referencing served JS asset..."
+          curl -fsS http://127.0.0.1:3000/ -o /tmp/root.html
+          JS_ASSET=$(grep -oE '/assets/[^"]+\.js' /tmp/root.html | head -n 1)
+          test -n "$JS_ASSET"
+          curl -fsS "http://127.0.0.1:3000${JS_ASSET}" >/dev/null
+
+          echo "Checking unknown /api/* returns JSON 404..."
+          NOT_FOUND_STATUS=$(curl -sS -o /tmp/404.json -w "%{http_code}" http://127.0.0.1:3000/api/does-not-exist)
+          test "$NOT_FOUND_STATUS" = "404"
+          grep -q '"NOT_FOUND"' /tmp/404.json
+
+      - name: 9. Upload Build Artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: devfix-build-reports
+          path: |
+            dist/
+            package.json
+          retention-days: 7
+
+  cd-deploy:
+    name: CD — Optional Render Deployment
+    needs: [ci-validate]
+    if: github.ref == 'refs/heads/main' && github.event_name == 'push' && vars.ENABLE_RENDER_DEPLOY == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: 1. Trigger Render Deployment via Deploy Hook
+        env:
+          RENDER_DEPLOY_HOOK_URL: ${{ secrets.RENDER_DEPLOY_HOOK_URL }}
+        run: |
+          if [ -z "$RENDER_DEPLOY_HOOK_URL" ]; then
+            echo "RENDER_DEPLOY_HOOK_URL not configured; skipping optional deployment."
+            exit 0
+          fi
+          curl -fsS -X POST "$RENDER_DEPLOY_HOOK_URL" >/dev/null
+          echo "Render deployment trigger acknowledged."
+
+      - name: 2. Optional Post-Deploy Health Verification
+        env:
+          RENDER_HEALTH_URL: ${{ secrets.RENDER_HEALTH_CHECK_URL }}
+        run: |
+          if [ -z "$RENDER_HEALTH_URL" ]; then
+            echo "RENDER_HEALTH_CHECK_URL not set; skipping remote health poll."
+            exit 0
+          fi
+          for ATTEMPT in $(seq 1 24); do
+            STATUS=$(curl -s -o /dev/null -w "%{http_code}" -m 10 "$RENDER_HEALTH_URL" || echo "000")
+            if [ "$STATUS" = "200" ]; then
+              echo "Production health check passed."
+              exit 0
+            fi
+            sleep 10
+          done
+          echo "::error::Post-deployment health check failed."
+          exit 1

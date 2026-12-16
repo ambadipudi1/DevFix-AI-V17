@@ -1,0 +1,17 @@
+node_modules
+dist
+build
+.git
+.github
+*.log
+logs
+.tmp
+.env
+.env.*
+data
+data/
+data/devfix.json
+data/workspaces
+bun.lock
+transformer-lab/checkpoints/*.pt
+transformer-lab/checkpoints/*.png
