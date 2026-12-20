@@ -66,6 +66,7 @@ export interface DebugSessionRecord {
 }
 
 export interface RepositoryRecord {
+  origin?: import('../repository/githubProject').Origin;
   id: string;
   userId?: string;
   name: string;
@@ -152,6 +153,11 @@ export interface PatchRecord {
     exitCode?: number | null;
     timedOut?: boolean;
     verificationStatus?: VerificationStatus;
+    executionProvider?: string;
+    trustedExecutionProvider?: boolean;
+    baselineTestDefinitionHash?: string;
+    candidateTestDefinitionHash?: string;
+    testDefinitionsConsistent?: boolean;
     details: string;
   };
   review: {
