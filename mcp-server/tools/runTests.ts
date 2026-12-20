@@ -1,4 +1,3 @@
-import { spawn } from 'child_process';
 import path from 'path';
 import fs from 'fs';
 import { MCPToolDefinition, RunTestsArgs, RunTestsResult } from '../types';
@@ -6,8 +5,7 @@ import { ExecutionPolicy } from '../../server/security/executionPolicy';
 
 export const runTestsDefinition: MCPToolDefinition = {
   name: 'run_tests',
-  description:
-    'Executes allowlisted workspace tests when host test execution is enabled or mocked; reports unavailable by default.',
+  description: 'Legacy test tool. Unavailable outside controlled tests.',
   inputSchema: {
     type: 'object',
     properties: {
@@ -46,7 +44,7 @@ const SHELL_META_CHARS = /[;&|`$><\n\r\\]/;
 
 export async function executeRunTests(
   args: RunTestsArgs,
-  context?: { signal?: AbortSignal }
+  context?: { signal?: AbortSignal },
 ): Promise<RunTestsResult> {
   const { workspacePath, testCommand = 'npm test', timeoutMs = 8000 } = args;
   const signal = context?.signal;
@@ -62,7 +60,11 @@ export async function executeRunTests(
   }
 
   const resolvedDir = path.resolve(workspacePath);
-  if (!fs.existsSync(resolvedDir) || fs.lstatSync(resolvedDir).isSymbolicLink() || !fs.statSync(resolvedDir).isDirectory()) {
+  if (
+    !fs.existsSync(resolvedDir) ||
+    fs.lstatSync(resolvedDir).isSymbolicLink() ||
+    !fs.statSync(resolvedDir).isDirectory()
+  ) {
     throw new Error(`Workspace path does not exist or is invalid: ${workspacePath}`);
   }
 
@@ -72,23 +74,32 @@ export async function executeRunTests(
   }
 
   const isAllowed = ALLOWED_TEST_PREFIXES.some(
-    (prefix) => normalizedCmd === prefix || normalizedCmd.startsWith(prefix + ' ') || normalizedCmd.startsWith('node tests/') || normalizedCmd.startsWith('python3 tests/')
+    (prefix) =>
+      normalizedCmd === prefix ||
+      normalizedCmd.startsWith(prefix + ' ') ||
+      normalizedCmd.startsWith('node tests/') ||
+      normalizedCmd.startsWith('python3 tests/'),
   );
 
   if (!isAllowed) {
     throw new Error(
-      `Execution Denied: Command '${testCommand}' is not in the allowlisted test runners: ${ALLOWED_TEST_PREFIXES.join(', ')}`
+      `Execution Denied: Command '${testCommand}' is not in the allowlisted test runners: ${ALLOWED_TEST_PREFIXES.join(', ')}`,
     );
   }
 
   // Test mock adapter check
   const mockRunner = ExecutionPolicy.getMockTestRunnerAdapter();
   if (mockRunner) {
-    return mockRunner(resolvedDir, normalizedCmd, timeoutMs, signal);
+    const mocked = await mockRunner(resolvedDir, normalizedCmd, timeoutMs, signal);
+    return {
+      ...mocked,
+      executionProvider: mocked.executionProvider ?? 'test_mock_adapter',
+      trustedProvider: mocked.trustedProvider ?? true,
+    };
   }
 
-  // Gate host test execution unless explicitly opted in
-  if (!ExecutionPolicy.isHostExecutionEnabled()) {
+  // Never spawn a shell or test process from an MCP request
+  {
     return {
       attempted: false,
       unavailable: true,
@@ -99,119 +110,9 @@ export async function executeRunTests(
       exitCode: -1,
       executionTimeMs: 0,
       timedOut: false,
-      reason: 'Host test execution disabled by default (ALLOW_UNSAFE_HOST_EXECUTION=false).',
+      reason: 'Host test execution disabled. Use isolated Python checks.',
+      executionProvider: 'unavailable',
+      trustedProvider: false,
     };
   }
-
-  const parts = normalizedCmd.split(/\s+/);
-  const cmd = parts[0];
-  const cmdArgs = parts.slice(1);
-  const boundedTimeout = Math.min(Math.max(Number(timeoutMs) || 8000, 500), 30000);
-  const startTime = Date.now();
-
-  return new Promise<RunTestsResult>((resolve, reject) => {
-    let stdout = '';
-    let stderr = '';
-    let killed = false;
-    let aborted = false;
-
-    const sanitizedEnv: NodeJS.ProcessEnv = {
-      PATH: process.env.PATH || '/usr/local/bin:/usr/bin:/bin',
-      NODE_ENV: 'test',
-      TMPDIR: resolvedDir,
-      HOME: resolvedDir,
-    };
-
-    const child = spawn(cmd, cmdArgs, {
-      cwd: resolvedDir,
-      env: sanitizedEnv,
-      stdio: ['pipe', 'pipe', 'pipe'],
-    });
-
-    child.stdin?.end();
-
-    const onAbort = () => {
-      aborted = true;
-      clearTimeout(timer);
-      try {
-        child.kill('SIGKILL');
-      } catch {
-        // ignore
-      }
-      const abortErr = new Error('Test execution cancelled by client disconnect.');
-      abortErr.name = 'AbortError';
-      reject(abortErr);
-    };
-
-    if (signal) {
-      signal.addEventListener('abort', onAbort, { once: true });
-    }
-
-    const timer = setTimeout(() => {
-      killed = true;
-      try {
-        child.kill('SIGKILL');
-      } catch {
-        // ignore
-      }
-    }, boundedTimeout);
-
-    child.stdout?.on('data', (chunk) => {
-      if (stdout.length < 8000) stdout += chunk.toString();
-    });
-
-    child.stderr?.on('data', (chunk) => {
-      if (stderr.length < 8000) stderr += chunk.toString();
-    });
-
-    child.on('close', (exitCode) => {
-      clearTimeout(timer);
-      if (signal) signal.removeEventListener('abort', onAbort);
-      if (aborted) return;
-
-      const duration = Date.now() - startTime;
-
-      if (killed) {
-        return resolve({
-          attempted: true,
-          success: false,
-          command: normalizedCmd,
-          stdout: stdout.trim(),
-          stderr: (stderr + '\n[Test execution timed out and was killed]').trim(),
-          exitCode: -1,
-          executionTimeMs: duration,
-          timedOut: true,
-        });
-      }
-
-      resolve({
-        attempted: true,
-        success: exitCode === 0,
-        command: normalizedCmd,
-        stdout: stdout.trim(),
-        stderr: stderr.trim(),
-        exitCode: exitCode ?? 1,
-        executionTimeMs: duration,
-        timedOut: false,
-      });
-    });
-
-    child.on('error', (err) => {
-      clearTimeout(timer);
-      if (signal) signal.removeEventListener('abort', onAbort);
-      if (aborted) return;
-
-      const duration = Date.now() - startTime;
-      resolve({
-        attempted: true,
-        success: false,
-        command: normalizedCmd,
-        stdout: '',
-        stderr: `Failed to spawn test runner '${cmd}': ${err.message}`,
-        exitCode: 1,
-        executionTimeMs: duration,
-        timedOut: false,
-      });
-    });
-  });
 }

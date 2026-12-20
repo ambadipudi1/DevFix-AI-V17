@@ -4,7 +4,7 @@ import { MCPToolDefinition, RunCodeArgs, RunCodeResult } from '../types';
 export const runCodeDefinition: MCPToolDefinition = {
   name: 'run_code',
   description:
-    'Safely verify supported source code (Python, JavaScript, TypeScript) when host execution is enabled; otherwise reports execution unavailable cleanly.',
+    'Legacy tool. Use the Python workflow for isolated checks.',
   inputSchema: {
     type: 'object',
     properties: {
@@ -65,5 +65,7 @@ export async function executeRunCode(
     timedOut: raw.timedOut,
     unavailable: Boolean(raw.unavailable),
     reason: raw.reason,
+    executionProvider: raw.executionProvider,
+    trustedProvider: raw.trustedProvider,
   };
 }
