@@ -1,3 +1,8 @@
+import { downloadProject } from '../repository/githubProject';
+import { analyzeProject, candidateAction } from '../repository/pythonProject';
+function publicRepo({ workspacePath, originalPath, ...rest }: RepositoryRecord) {
+  return rest;
+}
 import { Router, Request, Response } from 'express';
 import fs from 'fs';
 import path from 'path';
@@ -40,7 +45,9 @@ function requireOwnedRepo(repoId: string, req: Request, res: Response): Reposito
     return null;
   }
   if (!canAccessRepo(repo, req)) {
-    res.status(403).json({ success: false, error: 'Forbidden: you do not own this repository resource.' });
+    res
+      .status(403)
+      .json({ success: false, error: 'Forbidden: you do not own this repository resource.' });
     return null;
   }
   return repo;
@@ -50,7 +57,7 @@ function requireOwnedRepo(repoId: string, req: Request, res: Response): Reposito
 router.get('/', (req: Request, res: Response) => {
   const isAdmin = req.userRole === 'admin';
   const repos = db.getRepositories(req.userId, isAdmin);
-  res.json({ success: true, data: repos });
+  res.json({ success: true, data: repos.map(publicRepo) });
 });
 
 // 2. Seed / Load Canonical Demo Repository owned by requester
@@ -58,8 +65,8 @@ router.post(
   '/seed-demo',
   asyncHandler(async (req: Request, res: Response) => {
     const repo = await DemoRepositorySeed.ensureDemoRepository(false, req.userId);
-    res.json({ success: true, data: repo });
-  })
+    res.json({ success: true, data: publicRepo(repo) });
+  }),
 );
 
 // 3. Import Repository from ZIP (Base64 payload)
@@ -90,18 +97,100 @@ router.post(
         return res.status(400).json({ success: false, error: 'Invalid ZIP archive signature.' });
       }
       const repo = await RepositoryImporter.importFromZip(zipBuffer, name, req.userId);
-      return res.status(201).json({ success: true, data: repo });
+      return res.status(201).json({ success: true, data: publicRepo(repo) });
     } catch (err: any) {
       return res.status(400).json({ success: false, error: err.message });
     }
-  })
+  }),
+);
+
+router.post(
+  '/import-github',
+  rateLimiters.ai,
+  asyncHandler(async (req, res) => {
+    try {
+      const { origin, bytes } = await downloadProject(req.body?.url, AbortSignal.timeout(25000));
+      const repo = await RepositoryImporter.importFromZip(bytes, origin.slug, req.userId, origin);
+      res.status(201).json({ success: true, data: publicRepo(repo) });
+    } catch (e) {
+      res
+        .status(400)
+        .json({
+          error:
+            e instanceof Error && !e.message.includes(process.cwd())
+              ? e.message
+              : 'GitHub import failed.',
+        });
+    }
+  }),
+);
+router.post(
+  '/:id/python',
+  rateLimiters.ai,
+  asyncHandler(async (req, res) => {
+    const repo = requireOwnedRepo(req.params.id, req, res);
+    if (!repo) return;
+    if (repo.userId !== req.userId) {
+      res.sendStatus(403);
+      return;
+    }
+    const message = req.body?.description;
+    if (typeof message !== 'string' || message.length > 4000) {
+      res.status(400).json({ error: 'Supply a description up to 4000 characters.' });
+      return;
+    }
+    const ctl = new AbortController();
+    res.on('close', () => ctl.abort());
+    res.set({
+      'Content-Type': 'application/x-ndjson',
+      'Cache-Control': 'no-store',
+      'X-Accel-Buffering': 'no',
+    });
+    const send = (row: object) => {
+      if (!res.destroyed) res.write(JSON.stringify(row) + '\n');
+    };
+    send({ event: 'Indexing Python files and tests' });
+    try {
+      const data = await analyzeProject(
+        repo,
+        message,
+        AbortSignal.any([ctl.signal, AbortSignal.timeout(90000)]),
+        (event) => send({ event }),
+        req.body.externalAiConsent === true,
+      );
+      send({ data });
+    } catch {
+      send({ error: 'Analysis stopped. Check project size, timeout and file formats.' });
+    }
+    res.end();
+  }),
+);
+router.post(
+  '/:id/candidates/:candidate/:action',
+  rateLimiters.general,
+  asyncHandler(async (req, res) => {
+    const repo = requireOwnedRepo(req.params.id, req, res);
+    if (!repo) return;
+    try {
+      await candidateAction(req, res, repo);
+    } catch (e) {
+      res
+        .status(409)
+        .json({
+          error:
+            e instanceof Error && e.message.startsWith('Branch created')
+              ? e.message
+              : 'Export or GitHub operation failed. Recheck the base revision and permissions.',
+        });
+    }
+  }),
 );
 
 // 4. Get Repository Details
 router.get('/:id', (req: Request, res: Response) => {
   const repo = requireOwnedRepo(req.params.id, req, res);
   if (!repo) return;
-  res.json({ success: true, data: repo });
+  res.json({ success: true, data: publicRepo(repo) });
 });
 
 // 5. Get File Tree for Repository
@@ -120,7 +209,7 @@ router.get(
         totalFiles: metadata.totalFiles,
       },
     });
-  })
+  }),
 );
 
 // 6. Safe Read File Content from Workspace
@@ -151,7 +240,9 @@ router.get('/:id/file', (req: Request, res: Response) => {
   const realWorkspace = fs.realpathSync(resolvedWorkspace);
   const realTarget = fs.realpathSync(resolved);
   if (!realTarget.startsWith(realWorkspace + path.sep)) {
-    return res.status(403).json({ success: false, error: 'Resolved path escapes workspace boundaries.' });
+    return res
+      .status(403)
+      .json({ success: false, error: 'Resolved path escapes workspace boundaries.' });
   }
 
   const content = fs.readFileSync(realTarget, 'utf8');
@@ -195,7 +286,7 @@ router.post('/:id/diagnose-stream', rateLimiters.ai, async (req: Request, res: R
   };
 
   try {
-    const ai = getGeminiClient();
+    const ai = req.body?.externalAiConsent === true ? getGeminiClient() : null;
     const result = await RepositoryOrchestrator.executeDiagnosis(
       repo,
       issueDescription,
@@ -205,7 +296,7 @@ router.post('/:id/diagnose-stream', rateLimiters.ai, async (req: Request, res: R
         sendEvent({ type: 'progress', event: progressEvent });
       },
       req.id || `repo_diag_${Date.now()}`,
-      abortController.signal
+      abortController.signal,
     );
 
     sendEvent({ type: 'result', data: result });
@@ -241,11 +332,11 @@ router.post('/issues/:id/approve', (req: Request, res: Response) => {
     return res.status(404).json({ success: false, error: 'No patch found for this issue.' });
   }
 
-  const currentApproval = patch.approvalStatus || (
-    patch.status === 'approved' || patch.status === 'rejected' || patch.status === 'applied'
+  const currentApproval =
+    patch.approvalStatus ||
+    (patch.status === 'approved' || patch.status === 'rejected' || patch.status === 'applied'
       ? patch.status
-      : 'pending'
-  );
+      : 'pending');
 
   if (
     currentApproval === 'approved' ||
@@ -277,7 +368,7 @@ router.post('/issues/:id/approve', (req: Request, res: Response) => {
       data: {
         ...applied,
         approvalStatus: 'applied',
-        verificationStatus: patch.verificationStatus || 'verified',
+        verificationStatus: patch.verificationStatus || 'unverified',
       },
     });
   } catch (err: any) {

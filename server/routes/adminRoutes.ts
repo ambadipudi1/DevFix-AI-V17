@@ -8,6 +8,8 @@ import { StaticAnalyzerFallback } from '../services/staticAnalyzer';
 import { mcpServer } from '../../mcp-server/server';
 import { requireAuth, requireAdmin } from '../middleware/auth';
 import { asyncHandler } from '../middleware/asyncHandler';
+import { evaluateVerificationDecision } from '../../src/agents/verification/verificationPolicy';
+import { computeSha256 } from '../../src/agents/analysis/candidatePatchEngine';
 
 const router = Router();
 
@@ -105,24 +107,44 @@ router.post(
 
     tracer.stepStart(requestId, 'Reviewer Agent', 'Reviewer Agent', 'Reviewing verification evidence');
     const hasCandidate = correctedCode.trim() !== code.trim();
-    const reviewApproved = hasCandidate && executionSucceeded;
-    const verificationStatus: VerificationStatus = !hasCandidate
-      ? 'no_candidate'
-      : unavailable
-      ? 'unverified'
-      : reviewApproved
-      ? 'verified'
-      : 'failed';
+    const centralDecision = evaluateVerificationDecision({
+      noCandidate: !hasCandidate,
+      hasValidNonEmptyCandidate: hasCandidate,
+      staticValidationPassed: true,
+      candidateModified: hasCandidate,
+      originalSourceHash: computeSha256(code),
+      candidateSourceHash: computeSha256(correctedCode),
+      workflowId: requestId,
+      expectedWorkflowId: requestId,
+      executionAttempted: !unavailable && Boolean(mcpResult.data?.attempted),
+      executionUnavailable: unavailable,
+      executionProvider: mcpResult.data?.executionProvider,
+      trustedExecutionProvider: mcpResult.data?.trustedProvider,
+      baselineReproduced: false,
+      candidateRuntimeSuccess: executionSucceeded,
+      verificationKind: !unavailable && mcpResult.data?.attempted ? 'smoke' : 'none',
+      behavioralTestsPassed: false,
+      regressionTestsPassed: false,
+      totalTests: null,
+      passedTests: null,
+      failedTests: null,
+      skippedTests: null,
+    });
+    const reviewApproved = centralDecision.eligibleForVerified;
+    const verificationStatus: VerificationStatus = centralDecision.verificationStatus;
     const reviewSummary = !hasCandidate
       ? 'No candidate patch diff was generated (no_candidate).'
       : unavailable
       ? 'Static analysis proposed a boundary fix, but host code execution is disabled by default so runtime verification is unavailable.'
-      : reviewApproved
-      ? 'All runtime execution checks passed.'
+      : centralDecision.classification === 'smoke_execution'
+      ? 'Smoke execution passed (exit 0), but behavioral and regression assertions were not run; verification remains unverified.'
+      : executionSucceeded
+      ? centralDecision.reason
       : 'Verification execution failed; review required.';
     tracer.stepEnd(requestId, 'Reviewer Agent', reviewApproved ? 'success' : 'skipped', reviewSummary, {
       approved: reviewApproved,
       verificationStatus,
+      classification: centralDecision.classification,
     });
 
     const totalDuration = Date.now() - startTime;

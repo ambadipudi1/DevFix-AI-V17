@@ -104,6 +104,8 @@ const handleHealthDeps = async (_req: Request, res: Response) => {
     },
     toolsCount: mcpServer ? mcpServer.listTools().length : 0,
     capabilities: {
+      localModel: process.env.AI_PROVIDER==='local',
+      isolatedPythonConfigured: process.env.DEVFIX_PYTHON_RUNNER==='bubblewrap',
       hostExecutionEnabled: ExecutionPolicy.isHostExecutionEnabled(),
       sourceMutationEnabled: ExecutionPolicy.isSourceMutationEnabled(),
       geminiConfigured: config.hasGeminiKey,
