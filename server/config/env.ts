@@ -130,7 +130,7 @@ export const config: AppConfig = {
   geminiFallbackModel,
   jwtSecret,
   jwtExpiresIn: (process.env.JWT_EXPIRES_IN || '7d').trim(),
-  allowUnsafeHostExecution: process.env.ALLOW_UNSAFE_HOST_EXECUTION === 'true',
+  allowUnsafeHostExecution: false,
   enableSourceMutation: process.env.ENABLE_SOURCE_MUTATION === 'true',
   enableCicdRemoteConfig: process.env.ENABLE_CICD_REMOTE_CONFIG === 'true',
   seedDemoUser: process.env.SEED_DEMO_USER === 'true',
