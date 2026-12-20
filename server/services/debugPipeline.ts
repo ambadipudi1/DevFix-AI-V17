@@ -1,8 +1,10 @@
+import { LocalModel } from './localModel';
 import { GoogleGenAI } from '@google/genai';
 import { config } from '../config/env';
 import { logger } from '../observability/logger';
 import { ModelRouter } from './modelRouter';
 import { ManagerProgressEvent, runManagerAgent } from '../../src/agents/managerAgent';
+import { enforceDebuggingResultVerification } from '../../src/agents/verification/verificationPolicy';
 import type { DebuggingResult } from '../../src/types';
 
 export interface DebugPipelineInput {
@@ -61,9 +63,9 @@ export async function runDebugPipeline(input: DebugPipelineInput): Promise<Debug
     language,
     input.preferredModel,
     requestId,
-    input.externalAiConsent
+    input.externalAiConsent,
   );
-  let executedTarget: 'gemini' | 'staticAnalysis' = route.target;
+  let executedTarget: 'gemini' | 'local' | 'staticAnalysis' = route.target;
   let engineUsed = route.engineModel;
   let routingReason = route.reason;
   let result: DebuggingResult | null = null;
@@ -71,7 +73,7 @@ export async function runDebugPipeline(input: DebugPipelineInput): Promise<Debug
   const workflowOptions = {
     repositoryId: input.repositoryId,
     maxAttempts: input.maxAttempts,
-    timeoutMs: input.timeoutMs,
+    timeoutMs: input.timeoutMs ?? 75000,
   };
 
   if (route.target === 'gemini') {
@@ -87,7 +89,7 @@ export async function runDebugPipeline(input: DebugPipelineInput): Promise<Debug
         requestId,
         input.userId,
         input.signal,
-        workflowOptions
+        workflowOptions,
       );
     } catch (err: any) {
       if (err?.name === 'AbortError' || input.signal?.aborted) {
@@ -96,7 +98,7 @@ export async function runDebugPipeline(input: DebugPipelineInput): Promise<Debug
       logger.warn(
         'debug_pipeline_gemini_fallback',
         requestId,
-        `Gemini pipeline unavailable (${err?.safeMessage || err?.message || 'provider error'}); falling back to deterministic multi-agent static workflow.`
+        `Gemini pipeline unavailable (${err?.safeMessage || err?.message || 'provider error'}); falling back to deterministic multi-agent static workflow.`,
       );
       executedTarget = 'staticAnalysis';
       engineUsed = 'static-analyzer-v1';
@@ -105,9 +107,15 @@ export async function runDebugPipeline(input: DebugPipelineInput): Promise<Debug
     }
   }
 
+  const local =
+    process.env.AI_PROVIDER === 'local' &&
+    input.preferredModel !== 'staticAnalysis' &&
+    route.target === 'staticAnalysis'
+      ? new LocalModel()
+      : null;
   if (!result) {
     result = await runManagerAgent(
-      null,
+      local,
       language,
       input.code,
       input.description,
@@ -116,14 +124,54 @@ export async function runDebugPipeline(input: DebugPipelineInput): Promise<Debug
       requestId,
       input.userId,
       input.signal,
-      workflowOptions
+      workflowOptions,
     );
   }
+
+  if (local) {
+    if (local.responses > 0 && ['ai_assisted', 'hybrid'].includes(result.analysis?.analysisMode || '')) {
+      executedTarget = 'local';
+      engineUsed = 'local + AST';
+      routingReason = 'Local model on loopback. Valid JSON responses: ' + local.responses;
+    } else {
+      engineUsed = 'static-analyzer-v1';
+      routingReason = 'Local inference unavailable or invalid. Static analysis used.';
+    }
+  } else if (executedTarget === 'gemini' && result.analysis?.analysisMode?.startsWith('static_')) {
+    executedTarget = 'staticAnalysis';
+    engineUsed = 'static-analyzer-v1';
+    routingReason = 'Static fallback used.';
+  }
+  const enforced = enforceDebuggingResultVerification(result);
+  const normalizedResult: DebuggingResult = {
+    ...result,
+    verificationStatus: enforced.verificationStatus,
+    ...(result.workflowState
+      ? {
+          workflowState: {
+            ...result.workflowState,
+            verificationStatus: enforced.verificationStatus,
+          },
+        }
+      : {}),
+    ...(result.review && !enforced.decision.eligibleForVerified && result.review.approved
+      ? {
+          review: {
+            ...result.review,
+            approved: false,
+            disposition: enforced.decision.reviewerDisposition,
+            verificationStatus: enforced.verificationStatus,
+            verificationClassification: enforced.decision.classification,
+            failedVerificationRequirements: enforced.decision.failedRequirements,
+          },
+        }
+      : {}),
+  };
 
   const elapsedMs = Date.now() - startTime;
 
   return {
-    ...result,
+    ...normalizedResult,
     modelTarget: executedTarget,
     engineUsed,
     routingReason,
