@@ -1,3 +1,4 @@
+import { projectReviewTests } from './integration/projectReview.test';
 import { runValidatorTests } from './unit/validator.test';
 import { runSandboxTests } from './unit/sandbox.test';
 import { runModelRouterTests } from './unit/modelRouter.test';
@@ -25,6 +26,7 @@ import { runSecurityAndApiRegressionTests } from './integration/securityAndApiRe
 import { runWorkflowStateMachineTests } from './unit/workflowStateMachine.test';
 import { runPhaseC2AnalyzerFixerTests } from './unit/phaseC2AnalyzerFixer.test';
 import { runPhaseC3VerificationEngineTests } from './unit/phaseC3VerificationEngine.test';
+import { runPhaseC31VerificationCorrectionTests } from './unit/phaseC31VerificationCorrection.test';
 
 async function main() {
   console.log('================================================================');
@@ -54,9 +56,11 @@ async function main() {
     { name: 'Integration: Autonomous Repository Workflow (Stage 8)', fn: runRepositoryWorkflowIntegrationTests },
     { name: 'Integration: Predictive Workflow & Recommendation Decisions (Phase 10)', fn: runPredictiveWorkflowIntegrationTests },
     { name: 'Integration: Security, Auth, Ownership & API Regression Suite', fn: runSecurityAndApiRegressionTests },
+    { name: 'Integration: Python project review, GitHub transport and export', fn: projectReviewTests },
     { name: 'Unit: Manager Agent & Shared Workflow State Machine (Phase C1)', fn: runWorkflowStateMachineTests },
     { name: 'Unit: Intelligent AST Analyzer & Targeted Fixer (Phase C2)', fn: runPhaseC2AnalyzerFixerTests },
     { name: 'Unit: Verification Engine, Discovery, Generators & Independent Reviewer (Phase C3)', fn: runPhaseC3VerificationEngineTests },
+    { name: 'Unit: Verification Engine Correction — C3-001 (Phase C3.1)', fn: runPhaseC31VerificationCorrectionTests },
   ];
 
   for (const suite of suites) {

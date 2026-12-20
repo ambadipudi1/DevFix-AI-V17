@@ -1,3 +1,4 @@
+import { projectReviewTests } from './integration/projectReview.test';
 import { runE2ePipelineTests } from './integration/e2ePipeline.test';
 import { runFailureModesTests } from './integration/failureModes.test';
 import { runRepositoryWorkflowIntegrationTests } from './integration/repositoryWorkflow.test';
@@ -19,6 +20,7 @@ async function main() {
     { name: 'Integration: Autonomous Repository Workflow (Stage 8)', fn: runRepositoryWorkflowIntegrationTests },
     { name: 'Integration: Predictive Workflow & Recommendation Decisions (Phase 10)', fn: runPredictiveWorkflowIntegrationTests },
     { name: 'Integration: Security, Auth, Ownership & API Regression Suite', fn: runSecurityAndApiRegressionTests },
+    { name: 'Integration: Python project review, GitHub transport and export', fn: projectReviewTests },
   ];
 
   for (const suite of integrationSuites) {
