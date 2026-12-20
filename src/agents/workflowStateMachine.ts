@@ -1,5 +1,6 @@
+import type { AgentModel } from '../../server/services/localModel';
 import crypto from 'crypto';
-import type { GoogleGenAI } from '@google/genai';
+
 import {
   AgentName,
   AgentStep,
@@ -20,6 +21,10 @@ import { deriveRootCauseFromAnalysis, runAnalyzerAgent } from './analyzerAgent';
 import { runFixerAgent } from './fixerAgent';
 import { runTesterAgent } from './testerAgent';
 import { evaluateCandidateReview, runReviewerAgent } from './reviewerAgent';
+import {
+  enforceDebuggingResultVerification,
+  evaluateVerificationDecision,
+} from './verification/verificationPolicy';
 import { StaticAnalyzerFallback } from '../../server/services/staticAnalyzer';
 import { mcpClient } from '../services/mcpClient';
 import { MCPActivityEvent } from '../../mcp-server/types';
@@ -36,7 +41,7 @@ export interface WorkflowSpecialists {
   analyze?: (
     state: Readonly<WorkflowState>,
     context: {
-      ai: GoogleGenAI | null;
+      ai: AgentModel | null;
       code: string;
       description?: string;
       toolsUsed: Set<string>;
@@ -46,7 +51,7 @@ export interface WorkflowSpecialists {
   fix?: (
     state: Readonly<WorkflowState>,
     context: {
-      ai: GoogleGenAI | null;
+      ai: AgentModel | null;
       originalCode: string;
       analysis: AnalysisResult;
       previousTest?: TestResult;
@@ -67,7 +72,7 @@ export interface WorkflowSpecialists {
   review?: (
     state: Readonly<WorkflowState>,
     context: {
-      ai: GoogleGenAI | null;
+      ai: AgentModel | null;
       originalCode: string;
       analysis: AnalysisResult;
       fix: FixResult;
@@ -78,7 +83,7 @@ export interface WorkflowSpecialists {
 }
 
 export interface RunWorkflowOptions {
-  ai: GoogleGenAI | null;
+  ai: AgentModel | null;
   language: string;
   code: string;
   description?: string;
@@ -227,12 +232,44 @@ function toTestResultFromEvidence(ev: TestEvidenceRecord): TestResult {
     attempt: ev.attempt,
     attempts: ev.attempt,
     reason: ev.reason,
-    ...(ev.verificationReport ? {
-      verificationReport: ev.verificationReport,
-      staticValidation: ev.verificationReport.staticValidation,
-      generatedTests: ev.verificationReport.generatedTests,
-      discoveredTests: ev.verificationReport.testDiscovery,
-    } : {}),
+    ...(ev.workflowId ? { workflowId: ev.workflowId } : {}),
+    ...(ev.originalSourceHash ? { originalSourceHash: ev.originalSourceHash } : {}),
+    ...(ev.candidateSourceHash ? { candidateSourceHash: ev.candidateSourceHash } : {}),
+    ...(ev.executionProvider !== undefined ? { executionProvider: ev.executionProvider } : {}),
+    ...(ev.trustedExecutionProvider !== undefined
+      ? { trustedExecutionProvider: ev.trustedExecutionProvider }
+      : {}),
+    ...(ev.baselineReproduced !== undefined ? { baselineReproduced: ev.baselineReproduced } : {}),
+    ...(ev.behavioralTestsPassed !== undefined
+      ? { behavioralTestsPassed: ev.behavioralTestsPassed }
+      : {}),
+    ...(ev.regressionTestsPassed !== undefined
+      ? { regressionTestsPassed: ev.regressionTestsPassed }
+      : {}),
+    ...(ev.totalTests !== undefined ? { totalTests: ev.totalTests } : {}),
+    ...(ev.passedTests !== undefined ? { passedTests: ev.passedTests } : {}),
+    ...(ev.failedTests !== undefined ? { failedTests: ev.failedTests } : {}),
+    ...(ev.skippedTests !== undefined ? { skippedTests: ev.skippedTests } : {}),
+    ...(ev.baselineTestDefinitionHash !== undefined
+      ? { baselineTestDefinitionHash: ev.baselineTestDefinitionHash }
+      : {}),
+    ...(ev.candidateTestDefinitionHash !== undefined
+      ? { candidateTestDefinitionHash: ev.candidateTestDefinitionHash }
+      : {}),
+    ...(ev.testDefinitionsConsistent !== undefined
+      ? { testDefinitionsConsistent: ev.testDefinitionsConsistent }
+      : {}),
+    ...(ev.untrustedSentinelForged !== undefined
+      ? { untrustedSentinelForged: ev.untrustedSentinelForged }
+      : {}),
+    ...(ev.verificationReport
+      ? {
+          verificationReport: ev.verificationReport,
+          staticValidation: ev.verificationReport.staticValidation,
+          generatedTests: ev.verificationReport.generatedTests,
+          discoveredTests: ev.verificationReport.testDiscovery,
+        }
+      : {}),
   };
 }
 
@@ -732,6 +769,7 @@ export async function executeWorkflowStateMachine(
                   { requestId, userId: options.userId, signal: workflowAbort.signal },
                   {
                     originalCode: options.code,
+                    workflowId: state.workflowId,
                     analysis: state.findings || undefined,
                     fix: latestFix,
                     description: options.description,
@@ -776,8 +814,8 @@ export async function executeWorkflowStateMachine(
               ? `Skipped (${testResult.reason || 'Unsupported language'})${staticFailNote}`
               : testResult.success
               ? testResult.verificationKind === 'assertion'
-                ? 'Assertion & smoke tests passed'
-                : 'Smoke execution passed (exit 0)'
+                ? 'Behavioral & regression assertions executed'
+                : 'Smoke execution passed (exit 0 • unverified without assertions)'
               : testResult.timedOut
               ? 'Verification timed out'
               : `Verification failed (exit ${testResult.exitCode ?? 1})`;
@@ -814,6 +852,7 @@ export async function executeWorkflowStateMachine(
                 { requestId, userId: options.userId, signal: workflowAbort.signal },
                 {
                   originalCode: options.code,
+                  workflowId: state.workflowId,
                   analysis: state.findings || undefined,
                   fix: latestFix,
                   description: options.description,
@@ -843,10 +882,22 @@ export async function executeWorkflowStateMachine(
           const discoveredTestCount = testResult.discoveredTests
             ? testResult.discoveredTests.discoveredFiles.length + testResult.discoveredTests.inlineAssertionCount
             : 0;
+          const rt = testResult.verificationReport?.runtimeExecution;
 
           const evidenceRecord: TestEvidenceRecord = {
             attempt,
-            candidateSourceHash: state.candidateSourceHash,
+            workflowId:
+              testResult.workflowId ??
+              testResult.verificationReport?.workflowId ??
+              state.workflowId,
+            originalSourceHash:
+              testResult.originalSourceHash ??
+              testResult.verificationReport?.originalSourceHash ??
+              state.originalSourceHash,
+            candidateSourceHash:
+              testResult.candidateSourceHash ??
+              testResult.verificationReport?.candidateSourceHash ??
+              state.candidateSourceHash,
             attempted: Boolean(testResult.attempted),
             success: Boolean(testResult.success),
             unavailable: Boolean(testResult.unavailable),
@@ -862,6 +913,24 @@ export async function executeWorkflowStateMachine(
             ...(testResult.staticValidation ? { staticValidationPassed: testResult.staticValidation.passed } : {}),
             generatedTestCount,
             discoveredTestCount,
+            executionProvider: testResult.executionProvider ?? rt?.executionProvider,
+            trustedExecutionProvider:
+              testResult.trustedExecutionProvider ?? rt?.trustedExecutionProvider,
+            baselineReproduced: testResult.baselineReproduced ?? rt?.baselineReproduced,
+            behavioralTestsPassed: testResult.behavioralTestsPassed ?? rt?.assertionSuitePassed,
+            regressionTestsPassed: testResult.regressionTestsPassed ?? rt?.regressionTestsPassed,
+            totalTests: testResult.totalTests ?? rt?.totalTests ?? null,
+            passedTests: testResult.passedTests ?? rt?.passedTests ?? null,
+            failedTests: testResult.failedTests ?? rt?.failedTests ?? null,
+            skippedTests: testResult.skippedTests ?? rt?.skippedTests ?? null,
+            baselineTestDefinitionHash:
+              testResult.baselineTestDefinitionHash ?? rt?.baselineTestDefinitionHash,
+            candidateTestDefinitionHash:
+              testResult.candidateTestDefinitionHash ?? rt?.candidateTestDefinitionHash,
+            testDefinitionsConsistent:
+              testResult.testDefinitionsConsistent ?? rt?.testDefinitionsConsistent,
+            untrustedSentinelForged:
+              testResult.untrustedSentinelForged ?? rt?.untrustedSentinelForged,
             ...(testResult.verificationReport ? { verificationReport: testResult.verificationReport } : {}),
           };
           state.testEvidence.push(evidenceRecord);
@@ -913,109 +982,204 @@ export async function executeWorkflowStateMachine(
                 signal: workflowAbort.signal,
               });
             } else {
-              reviewResult = await runReviewerAgent(
-                options.ai,
-                language,
-                options.code,
-                findings,
-                latestFix,
-                latestTest,
-                { requestId, userId: options.userId, signal: workflowAbort.signal }
-              );
+                reviewResult = await runReviewerAgent(
+                  options.ai,
+                  language,
+                  options.code,
+                  findings,
+                  latestFix,
+                  latestTest,
+                  {
+                    requestId,
+                    userId: options.userId,
+                    signal: workflowAbort.signal,
+                    workflowId: state.workflowId,
+                  }
+                );
+              }
+            } catch (err: any) {
+              if (err?.name === 'AbortError' || workflowAbort.signal.aborted) {
+                markCancelledAndMaybeThrow(
+                  'Reviewer',
+                  timedOutReason || err?.message || 'Reviewer aborted by caller.',
+                  Boolean(timedOutReason)
+                );
+                break;
+              }
+              appendError(state, 'Reviewer', 'review', 'REVIEWER_FALLBACK', err?.message || 'Reviewer error', true);
+              reviewResult = evaluateCandidateReview(options.code, findings, latestFix, latestTest, language, {
+                expectedWorkflowId: state.workflowId,
+                expectedCandidateHash: state.candidateSourceHash,
+              });
             }
-          } catch (err: any) {
-            if (err?.name === 'AbortError' || workflowAbort.signal.aborted) {
-              markCancelledAndMaybeThrow(
-                'Reviewer',
-                timedOutReason || err?.message || 'Reviewer aborted by caller.',
-                Boolean(timedOutReason)
-              );
-              break;
-            }
-            appendError(state, 'Reviewer', 'review', 'REVIEWER_FALLBACK', err?.message || 'Reviewer error', true);
-            reviewResult = evaluateCandidateReview(options.code, findings, latestFix, latestTest, language);
-          }
 
-          if (checkSignalOrTimeout('Reviewer')) break;
+            if (checkSignalOrTimeout('Reviewer')) break;
 
-          // Ensure deterministic evidence gate invariants are always honored even with custom review specialist
-          const policyGate = evaluateCandidateReview(options.code, findings, latestFix, latestTest, language);
-          const effectiveApproved = Boolean(reviewResult.approved && policyGate.approved);
-          const effectiveDisposition: ReviewResult['disposition'] = effectiveApproved
-            ? 'approved'
-            : policyGate.disposition === 'unverified'
-            ? 'unverified'
-            : 'rejected';
-          const effectiveChangeRequested =
-            !effectiveApproved &&
-            effectiveDisposition === 'rejected' &&
-            Boolean(reviewResult.changeRequested ?? policyGate.changeRequested ?? (latestTest.attempted && !latestTest.unavailable));
+            // Ensure strict verification gate invariants are ALWAYS honored even with custom review specialist or AI review
+            const policyGate = evaluateCandidateReview(
+              options.code,
+              findings,
+              latestFix,
+              latestTest,
+              language,
+              {
+                expectedWorkflowId: state.workflowId,
+                expectedCandidateHash: state.candidateSourceHash,
+              }
+            );
+            const effectiveApproved = Boolean(reviewResult.approved && policyGate.approved);
+            const reviewerExplicitReject =
+              !effectiveApproved &&
+              reviewResult.disposition === 'rejected' &&
+              Boolean(reviewResult.changeRequested);
 
-          const normalizedReview: ReviewResult = {
-            ...reviewResult,
-            approved: effectiveApproved,
-            changeRequested: effectiveChangeRequested,
-            disposition: effectiveDisposition,
-            verificationStatus: effectiveApproved
-              ? 'verified'
-              : policyGate.verificationStatus || reviewResult.verificationStatus || 'unverified',
-            auditChecklist: reviewResult.auditChecklist || policyGate.auditChecklist,
-            independentAssessment: reviewResult.independentAssessment || policyGate.independentAssessment,
-            riskLevel: reviewResult.riskLevel || policyGate.riskLevel,
-            diffSummary: reviewResult.diffSummary || policyGate.diffSummary,
-          };
+            const effectiveDisposition: ReviewResult['disposition'] = effectiveApproved
+              ? 'approved'
+              : reviewerExplicitReject
+              ? 'rejected'
+              : policyGate.disposition || 'unverified';
+            const effectiveChangeRequested =
+              !effectiveApproved &&
+              effectiveDisposition === 'rejected' &&
+              Boolean(reviewResult.changeRequested ?? policyGate.changeRequested);
 
-          state.reviewDecision = normalizedReview;
+            const normalizedReview: ReviewResult = {
+              ...reviewResult,
+              approved: effectiveApproved,
+              changeRequested: effectiveChangeRequested,
+              disposition: effectiveDisposition,
+              verificationStatus: effectiveApproved
+                ? 'verified'
+                : policyGate.verificationStatus || reviewResult.verificationStatus || 'unverified',
+              verificationClassification: policyGate.verificationClassification,
+              failedVerificationRequirements: policyGate.failedVerificationRequirements,
+              summary: effectiveApproved
+                ? reviewResult.summary
+                : reviewerExplicitReject
+                ? reviewResult.summary
+                : policyGate.summary,
+              auditChecklist: reviewResult.auditChecklist || policyGate.auditChecklist,
+              independentAssessment: reviewResult.independentAssessment || policyGate.independentAssessment,
+              riskLevel: effectiveApproved ? (reviewResult.riskLevel || policyGate.riskLevel) : policyGate.riskLevel,
+              diffSummary: reviewResult.diffSummary || policyGate.diffSummary,
+            };
 
-          const reviewerBadge = normalizedReview.approved
-            ? latestTest.verificationKind === 'assertion'
-              ? 'Candidate APPROVED (Assertion Verified)'
-              : 'Candidate APPROVED (Smoke Verified)'
-            : normalizedReview.disposition === 'unverified'
-            ? 'Candidate UNVERIFIED'
-            : `Candidate REJECTED (Cycle ${attempt})`;
+            state.reviewDecision = normalizedReview;
 
-          updateAgent(
-            'Reviewer',
-            normalizedReview.approved
-              ? 'Completed'
+            const reviewerBadge = normalizedReview.approved
+              ? 'Candidate APPROVED (Behavioral & Regression Verified)'
+              : normalizedReview.disposition === 'insufficient_evidence'
+              ? 'Insufficient Verification Evidence (UNVERIFIED)'
               : normalizedReview.disposition === 'unverified'
-              ? 'Completed'
-              : attempt < state.maxAttempts && !duplicateCandidateDetected
-              ? 'Working'
-              : 'Failed',
-            reviewerBadge,
-            normalizedReview.summary,
-            attempt
-          );
-          appendLog(state, 'Reviewer', 'review', 'reviewer_completed', normalizedReview.summary, {
-            attempt,
-            durationMs: Date.now() - t0,
-            metadata: {
-              approved: normalizedReview.approved,
-              disposition: normalizedReview.disposition,
-              changeRequested: normalizedReview.changeRequested,
-              verificationStatus: normalizedReview.verificationStatus,
-            },
-          });
+              ? 'Candidate UNVERIFIED'
+              : `Candidate REJECTED (Cycle ${attempt})`;
 
-          state.currentAgent = 'Manager';
-          state.currentStage = 'manager_decide';
-          notifyState();
-          break;
-        }
+            updateAgent(
+              'Reviewer',
+              normalizedReview.approved ||
+                normalizedReview.disposition === 'unverified' ||
+                normalizedReview.disposition === 'insufficient_evidence'
+                ? 'Completed'
+                : attempt < state.maxAttempts && !duplicateCandidateDetected
+                ? 'Working'
+                : 'Failed',
+              reviewerBadge,
+              normalizedReview.summary,
+              attempt
+            );
+            appendLog(state, 'Reviewer', 'review', 'reviewer_completed', normalizedReview.summary, {
+              attempt,
+              durationMs: Date.now() - t0,
+              metadata: {
+                approved: normalizedReview.approved,
+                disposition: normalizedReview.disposition,
+                changeRequested: normalizedReview.changeRequested,
+                verificationStatus: normalizedReview.verificationStatus,
+                classification: normalizedReview.verificationClassification,
+              },
+            });
+
+            state.currentAgent = 'Manager';
+            state.currentStage = 'manager_decide';
+            notifyState();
+            break;
+          }
 
         case 'manager_decide': {
           const decision = state.reviewDecision;
           const latestEvidence =
             state.testEvidence.length > 0 ? state.testEvidence[state.testEvidence.length - 1] : undefined;
 
-          // 1. Approved & verified -> finish
-          if (decision?.approved && latestEvidence?.attempted && latestEvidence?.success) {
+          const latestRt = latestEvidence?.verificationReport?.runtimeExecution;
+          const hasActionableDefect = Boolean(
+            state.findings?.status === 'error_found' &&
+              state.findings.problems.some((p) => p.severity === 'high' || p.severity === 'medium')
+          );
+          const candidateUnchanged =
+            latestFix.correctedCode.trim() === options.code.trim();
+          const noCandidate = Boolean(
+            latestFix.correctedCode.trim().length === 0 ||
+              (hasActionableDefect && candidateUnchanged) ||
+              decision?.verificationStatus === 'no_candidate'
+          );
+
+          const centralDecision = evaluateVerificationDecision({
+            noCandidate,
+            hasValidNonEmptyCandidate:
+              latestFix.correctedCode.trim().length > 0 &&
+              (!hasActionableDefect || !candidateUnchanged) &&
+              latestEvidence?.staticValidationPassed !== false,
+            staticValidationPassed: latestEvidence?.staticValidationPassed ?? true,
+            candidateModified: !candidateUnchanged,
+            originalSourceHash: latestEvidence?.originalSourceHash ?? state.originalSourceHash,
+            expectedOriginalSourceHash: state.originalSourceHash,
+            candidateSourceHash: latestEvidence?.candidateSourceHash ?? state.candidateSourceHash,
+            expectedCandidateSourceHash: state.candidateSourceHash,
+            workflowId: latestEvidence?.workflowId,
+            expectedWorkflowId: state.workflowId,
+            executionAttempted: Boolean(latestEvidence?.attempted),
+            executionUnavailable: Boolean(latestEvidence?.unavailable),
+            executionProvider:
+              latestEvidence?.executionProvider ?? latestRt?.executionProvider,
+            trustedExecutionProvider:
+              latestEvidence?.trustedExecutionProvider ?? latestRt?.trustedExecutionProvider,
+            baselineReproduced: Boolean(
+              latestEvidence?.baselineReproduced ?? latestRt?.baselineReproduced
+            ),
+            candidateRuntimeSuccess: Boolean(latestEvidence?.success),
+            verificationKind: latestEvidence?.verificationKind ?? latestRt?.verificationKind ?? 'none',
+            behavioralTestsPassed: Boolean(
+              latestEvidence?.behavioralTestsPassed ?? latestRt?.assertionSuitePassed
+            ),
+            regressionTestsPassed: Boolean(
+              latestEvidence?.regressionTestsPassed ?? latestRt?.regressionTestsPassed
+            ),
+            totalTests: latestEvidence?.totalTests ?? latestRt?.totalTests ?? null,
+            passedTests: latestEvidence?.passedTests ?? latestRt?.passedTests ?? null,
+            failedTests: latestEvidence?.failedTests ?? latestRt?.failedTests ?? null,
+            skippedTests: latestEvidence?.skippedTests ?? latestRt?.skippedTests ?? null,
+            regressionsDetected:
+              latestEvidence?.failedTests ?? latestRt?.failedTests ?? 0,
+            baselineTestDefinitionHash:
+              latestEvidence?.baselineTestDefinitionHash ?? latestRt?.baselineTestDefinitionHash,
+            candidateTestDefinitionHash:
+              latestEvidence?.candidateTestDefinitionHash ?? latestRt?.candidateTestDefinitionHash,
+            testDefinitionsConsistent:
+              latestEvidence?.testDefinitionsConsistent ?? latestRt?.testDefinitionsConsistent,
+            untrustedSentinelForged: Boolean(
+              latestEvidence?.untrustedSentinelForged ?? latestRt?.untrustedSentinelForged
+            ),
+            requireReviewerApproval: true,
+            reviewerApproved: Boolean(decision?.approved),
+            reviewerRejected: decision?.disposition === 'rejected',
+          });
+
+          // 1. Strictly verified only when central policy approves all invariants
+          if (centralDecision.eligibleForVerified && centralDecision.verificationStatus === 'verified') {
             state.verificationStatus = 'verified';
             state.currentStage = 'completed';
             state.completedAt = new Date().toISOString();
-            appendLog(state, 'Manager', 'completed', 'workflow_verified', 'Manager approved final verified solution.', {
+            appendLog(state, 'Manager', 'completed', 'workflow_verified', 'Manager confirmed strict verification and reviewer signoff.', {
               attempt: state.attemptCount,
             });
             break;
@@ -1030,8 +1194,7 @@ export async function executeWorkflowStateMachine(
               state.attemptCount < state.maxAttempts
           );
           if ((!latestEvidence || latestEvidence.unavailable || !latestEvidence.attempted) && !canRetryStaticFailure) {
-            state.verificationStatus =
-              decision?.verificationStatus || 'unverified';
+            state.verificationStatus = centralDecision.verificationStatus;
             state.currentStage = 'completed';
             state.completedAt = new Date().toISOString();
             appendLog(
@@ -1039,7 +1202,7 @@ export async function executeWorkflowStateMachine(
               'Manager',
               'completed',
               'workflow_unverified',
-              'Verification execution unavailable or skipped; returning unverified result.',
+              centralDecision.reason || 'Verification execution unavailable or skipped; returning unverified result.',
               { attempt: state.attemptCount }
             );
             break;
@@ -1048,7 +1211,11 @@ export async function executeWorkflowStateMachine(
           // 3. Duplicate candidate halted retries
           if (duplicateCandidateDetected) {
             state.verificationStatus =
-              decision?.verificationStatus || (latestEvidence?.attempted && !latestEvidence?.success ? 'failed' : 'no_candidate');
+              centralDecision.verificationStatus === 'failed' || (latestEvidence?.attempted && !latestEvidence?.success)
+                ? 'failed'
+                : noCandidate
+                ? 'no_candidate'
+                : centralDecision.verificationStatus;
             state.currentStage = 'completed';
             state.completedAt = new Date().toISOString();
             appendLog(
@@ -1063,8 +1230,17 @@ export async function executeWorkflowStateMachine(
           }
 
           // 4. Retry budget exhausted
+          const testFailed = Boolean(
+            latestEvidence?.attempted &&
+              (!latestEvidence?.success ||
+                (typeof latestEvidence?.failedTests === 'number' && latestEvidence.failedTests > 0))
+          );
+          const changeRequested = Boolean(decision?.changeRequested || decision?.disposition === 'rejected');
+
           if (state.attemptCount >= state.maxAttempts) {
-            state.verificationStatus = decision?.verificationStatus || 'failed';
+            state.verificationStatus = testFailed || latestEvidence?.staticValidationPassed === false
+              ? 'failed'
+              : centralDecision.verificationStatus;
             state.currentStage = 'completed';
             state.completedAt = new Date().toISOString();
             appendLog(
@@ -1072,16 +1248,13 @@ export async function executeWorkflowStateMachine(
               'Manager',
               'completed',
               'workflow_max_attempts_reached',
-              `Stopped after reaching maxAttempts=${state.maxAttempts}.`,
+              `Stopped after reaching maxAttempts=${state.maxAttempts} (status=${state.verificationStatus}).`,
               { attempt: state.attemptCount }
             );
             break;
           }
 
-          // 5. Failed relevant test or Reviewer change request -> return to Fixer with evidence
-          const testFailed = Boolean(latestEvidence?.attempted && !latestEvidence?.success);
-          const changeRequested = Boolean(decision?.changeRequested || decision?.disposition === 'rejected');
-
+          // 5. Failed relevant test or Reviewer rejection/change request -> return to Fixer with evidence
           if (testFailed || changeRequested) {
             const transitionReason = testFailed
               ? `Tests failed on attempt ${state.attemptCount}; returning evidence to Fixer for cycle ${state.attemptCount + 1}.`
@@ -1097,10 +1270,18 @@ export async function executeWorkflowStateMachine(
             break;
           }
 
-          // 6. Safe terminal fallback
-          state.verificationStatus = decision?.verificationStatus || 'unverified';
+          // 6. Smoke execution or incomplete behavioral/hash/count/provider evidence without test failure -> unverified
+          state.verificationStatus = centralDecision.verificationStatus;
           state.currentStage = 'completed';
           state.completedAt = new Date().toISOString();
+          appendLog(
+            state,
+            'Manager',
+            'completed',
+            'workflow_unverified_insufficient_evidence',
+            centralDecision.reason || 'Runtime execution lacked full behavioral/regression verification; marked unverified.',
+            { attempt: state.attemptCount }
+          );
           break;
         }
       }
@@ -1182,8 +1363,10 @@ export async function executeWorkflowStateMachine(
       example: {
         input: `Original ${language} snippet`,
         expectedOutput:
-          latestTest.attempted && latestTest.success
-            ? latestTest.stdout || 'Smoke execution completed with exit code 0.'
+          state.verificationStatus === 'verified' && latestTest.attempted && latestTest.success
+            ? latestTest.stdout || 'Behavioral and regression assertions verified.'
+            : latestTest.attempted && latestTest.success
+            ? 'Smoke execution completed with exit code 0 (behavioral verification remains unverified).'
             : 'Execution did not pass or was not run; see verification status.',
       },
       learningTip,
@@ -1204,6 +1387,19 @@ export async function executeWorkflowStateMachine(
       workflowId: state.workflowId,
       workflowState: finalStateSnapshot,
     };
+
+    const enforced = enforceDebuggingResultVerification(result);
+    if (result.verificationStatus !== enforced.verificationStatus) {
+      result.verificationStatus = enforced.verificationStatus;
+      finalStateSnapshot.verificationStatus = enforced.verificationStatus;
+      if (result.review && !enforced.decision.eligibleForVerified && result.review.approved) {
+        result.review.approved = false;
+        result.review.disposition = enforced.decision.reviewerDisposition;
+        result.review.verificationStatus = enforced.verificationStatus;
+        result.review.verificationClassification = enforced.decision.classification;
+        result.review.failedVerificationRequirements = enforced.decision.failedRequirements;
+      }
+    }
 
     return {
       state: finalStateSnapshot,

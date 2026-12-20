@@ -1,4 +1,5 @@
-import { GoogleGenAI, Type } from '@google/genai';
+import type { AgentModel } from '../../server/services/localModel';
+import { Type } from '@google/genai';
 import {
   AnalysisResult,
   FixResult,
@@ -186,7 +187,7 @@ function buildStaticFixResult(params: {
 }
 
 export async function runFixerAgent(
-  ai: GoogleGenAI | null,
+  ai: AgentModel | null,
   language: string,
   originalCode: string,
   analysis: AnalysisResult,

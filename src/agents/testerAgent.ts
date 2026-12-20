@@ -22,6 +22,7 @@ Return structured JSON.`;
 
 export interface TesterContext {
   originalCode?: string;
+  workflowId?: string;
   analysis?: AnalysisResult;
   fix?: FixResult;
   description?: string;
@@ -44,6 +45,7 @@ export async function runTesterAgent(
     originalCode: context?.originalCode ?? code,
     language,
     attempt,
+    workflowId: context?.workflowId,
     analysis: context?.analysis,
     fix: context?.fix,
     description: context?.description,

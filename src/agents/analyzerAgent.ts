@@ -1,5 +1,6 @@
+import type { AgentModel } from '../../server/services/localModel';
 import crypto from 'crypto';
-import { GoogleGenAI, Type } from '@google/genai';
+import { Type } from '@google/genai';
 import {
   AnalysisResult,
   ConfidenceLevel,
@@ -298,7 +299,7 @@ function validateAiAnalysisResponse(
 }
 
 export async function runAnalyzerAgent(
-  ai: GoogleGenAI | null,
+  ai: AgentModel | null,
   language: string,
   code: string,
   description?: string,

@@ -1,4 +1,5 @@
-import { GoogleGenAI } from '@google/genai';
+import type { AgentModel } from '../../server/services/localModel';
+
 import {
   AgentStep,
   DebuggingResult,
@@ -45,7 +46,7 @@ Your conditional orchestration rules are:
 
 export async function runWorkflowOrchestrator(
   params: {
-    ai: GoogleGenAI | null;
+    ai: AgentModel | null;
     language: string;
     code: string;
     description?: string;
@@ -78,7 +79,7 @@ export async function runWorkflowOrchestrator(
 }
 
 export async function runManagerAgent(
-  ai: GoogleGenAI | null,
+  ai: AgentModel | null,
   language: string,
   code: string,
   description: string | undefined,

@@ -1,4 +1,5 @@
-import { GoogleGenAI, Type } from '@google/genai';
+import type { AgentModel } from '../../server/services/localModel';
+import { Type } from '@google/genai';
 import {
   AnalysisResult,
   FixResult,
@@ -10,6 +11,8 @@ import { callGeminiWithRetry } from '../services/geminiClient';
 import { config } from '../../server/config/env';
 import { computeUnifiedDiff } from './analysis/diffEngine';
 import { validateCandidateStatically } from './verification/staticCandidateValidator';
+import { computeSha256 } from './analysis/candidatePatchEngine';
+import { evaluateVerificationDecision } from './verification/verificationPolicy';
 
 export const REVIEWER_SYSTEM_INSTRUCTION = `You are the Independent Reviewer Agent in DevFix AI.
 
@@ -17,13 +20,14 @@ Audit independently:
 - original source code & Analyzer findings
 - unified diff scope and minimal-change discipline
 - candidate corrected code & static candidate validation checks
-- Tester results (smoke run, assertion checks, execution availability)
+- Tester results (static assessment, smoke execution, behavioral verification, regression verification, baseline reproduction, hash binding, execution provider trust)
 
 Rules:
 - Never approve when Tester execution failed.
-- Never approve when static candidate validation failed (syntax regression, unresolved repairable defect, silent suppression, missing API function).
-- Never approve when runtime execution was skipped or unavailable (mark candidate unverified instead).
-- Never approve when a high/medium diagnosed defect remains unchanged in candidate code.
+- Never approve when only smoke execution (exit 0) passed without behavioral & regression assertions.
+- Never approve when baseline failure reproduction, positive non-zero test counts, hash consistency, or trusted execution provenance is missing.
+- Never approve when static candidate validation failed.
+- Never approve when runtime execution was skipped or unavailable (mark unverified / insufficient_evidence).
 
 Return structured JSON.`;
 
@@ -32,7 +36,7 @@ const REVIEW_SCHEMA = {
   properties: {
     approved: {
       type: Type.BOOLEAN,
-      description: 'True only if the solution solves the problem, passes static validation, and runtime verification succeeded; false otherwise',
+      description: 'True only if static checks, baseline reproduction, behavioral assertions, regression tests, and trusted execution provenance all passed; false otherwise',
     },
     summary: {
       type: Type.STRING,
@@ -41,27 +45,33 @@ const REVIEW_SCHEMA = {
     remainingIssues: {
       type: Type.ARRAY,
       items: { type: Type.STRING },
-      description: 'Any remaining bugs, edge cases, unverified paths, or regressions',
+      description: 'Any remaining bugs, edge cases, unverified paths, or missing verification evidence',
     },
     recommendations: {
       type: Type.ARRAY,
       items: { type: Type.STRING },
-      description: 'Guidance if rejected/unverified, or final verification notes',
+      description: 'Guidance if insufficient_evidence/rejected/unverified, or final verification notes',
     },
   },
   required: ['approved', 'summary', 'remainingIssues', 'recommendations'],
 };
 
 /**
- * Independent deterministic review audit & evidence gate shared by Gemini post-validation
- * and offline fallback. Audits diff scope, static validation, and runtime verification proof.
+ * Independent deterministic review audit & strict verification gate (Phase C3.1).
+ * Distinguishes:
+ * - Static assessment
+ * - Smoke execution
+ * - Behavioral verification
+ * - Regression verification
+ * - Insufficient evidence
  */
 export function evaluateCandidateReview(
   originalCode: string,
   analysis: AnalysisResult,
   fix: FixResult,
   test: TestResult,
-  language?: string
+  language?: string,
+  context?: { expectedWorkflowId?: string; expectedCandidateHash?: string }
 ): ReviewResult {
   const effectiveLang =
     language || analysis.language || test.verificationReport?.language || 'Python';
@@ -90,27 +100,102 @@ export function evaluateCandidateReview(
   const codeUnchanged = fix.correctedCode.trim() === originalCode.trim();
   const remainingDefectUnfixed = hasBlockingDefect && codeUnchanged;
 
+  const originalHash =
+    test.originalSourceHash ||
+    test.verificationReport?.originalSourceHash ||
+    computeSha256(originalCode || '');
+  const actualCandidateHash = computeSha256(fix.correctedCode || '');
+  const testCandidateHash =
+    test.candidateSourceHash || test.verificationReport?.candidateSourceHash;
+
+  const rt = test.verificationReport?.runtimeExecution;
+  const baselineReproduced = Boolean(
+    test.baselineReproduced ?? rt?.baselineReproduced
+  );
+  const behavioralTestsPassed = Boolean(
+    test.behavioralTestsPassed ?? rt?.assertionSuitePassed
+  );
+  const regressionTestsPassed = Boolean(
+    test.regressionTestsPassed ?? rt?.regressionTestsPassed
+  );
+  const totalTests = test.totalTests ?? rt?.totalTests ?? null;
+  const passedTests = test.passedTests ?? rt?.passedTests ?? null;
+  const failedTests = test.failedTests ?? rt?.failedTests ?? null;
+  const skippedTests = test.skippedTests ?? rt?.skippedTests ?? null;
+  const executionProvider = test.executionProvider ?? rt?.executionProvider;
+  const trustedExecutionProvider =
+    test.trustedExecutionProvider ?? rt?.trustedExecutionProvider;
+  const baselineTestDefinitionHash =
+    test.baselineTestDefinitionHash ?? rt?.baselineTestDefinitionHash;
+  const candidateTestDefinitionHash =
+    test.candidateTestDefinitionHash ?? rt?.candidateTestDefinitionHash;
+  const testDefinitionsConsistent =
+    test.testDefinitionsConsistent ?? rt?.testDefinitionsConsistent;
+  const untrustedSentinelForged = Boolean(
+    test.untrustedSentinelForged ?? rt?.untrustedSentinelForged
+  );
+  const reportWorkflowId =
+    test.workflowId ?? test.verificationReport?.workflowId;
+
+  const decision = evaluateVerificationDecision({
+    noCandidate: remainingDefectUnfixed || fix.correctedCode.trim().length === 0,
+    hasValidNonEmptyCandidate:
+      fix.correctedCode.trim().length > 0 && !remainingDefectUnfixed && staticValidation.passed,
+    staticValidationPassed: staticValidation.passed,
+    candidateModified: !codeUnchanged,
+    originalSourceHash: originalHash,
+    expectedOriginalSourceHash: computeSha256(originalCode || ''),
+    candidateSourceHash: testCandidateHash,
+    expectedCandidateSourceHash: context?.expectedCandidateHash || actualCandidateHash,
+    workflowId: reportWorkflowId,
+    expectedWorkflowId: context?.expectedWorkflowId || reportWorkflowId,
+    executionAttempted: Boolean(test.attempted),
+    executionUnavailable: Boolean(test.unavailable),
+    executionProvider,
+    trustedExecutionProvider,
+    baselineReproduced,
+    candidateRuntimeSuccess: Boolean(test.success),
+    verificationKind: test.verificationKind || rt?.verificationKind || 'none',
+    behavioralTestsPassed,
+    regressionTestsPassed,
+    totalTests,
+    passedTests,
+    failedTests,
+    skippedTests,
+    regressionsDetected: failedTests ?? 0,
+    baselineTestDefinitionHash,
+    candidateTestDefinitionHash,
+    testDefinitionsConsistent,
+    untrustedSentinelForged,
+    requireReviewerApproval: false,
+  });
+
   const auditChecklist: ReviewAuditCheck[] = [];
 
   auditChecklist.push({
     id: 'diff_scope',
-    label: 'Minimal Diff Audit',
+    label: 'Minimal Diff & Hash Binding',
     status: codeUnchanged
       ? hasBlockingDefect
         ? 'warn'
         : 'pass'
+      : testCandidateHash && testCandidateHash !== actualCandidateHash
+      ? 'fail'
       : 'pass',
-    details: codeUnchanged
-      ? hasBlockingDefect
-        ? 'Zero diff lines changed despite diagnosed defect.'
-        : 'Source cleanly preserved with 0 modifications.'
-      : `Modified patch scope: +${addedLines} / -${removedLines} line changes.`,
+    details:
+      testCandidateHash && testCandidateHash !== actualCandidateHash
+        ? 'Evidence candidate hash does not match current candidate code.'
+        : codeUnchanged
+        ? hasBlockingDefect
+          ? 'Zero diff lines changed despite diagnosed defect.'
+          : 'Source cleanly preserved with 0 modifications.'
+        : `Modified patch scope: +${addedLines} / -${removedLines} line changes.`,
   });
 
   const suppressCheck = staticValidation.checks.find((c) => c.id === 'no_silent_suppression');
   auditChecklist.push({
     id: 'static_validation',
-    label: 'Static Syntax & Defect Resolution',
+    label: 'Static Assessment & Defect Resolution',
     status: staticValidation.passed ? 'pass' : 'fail',
     details: staticValidation.summary,
   });
@@ -125,21 +210,28 @@ export function evaluateCandidateReview(
 
   auditChecklist.push({
     id: 'runtime_verification',
-    label: 'Runtime Sandbox Execution',
-    status: test.unavailable || !test.attempted
-      ? 'unverified'
-      : test.success
-      ? 'pass'
-      : 'fail',
+    label: 'Trusted Sandbox & Baseline Reproduction',
+    status:
+      test.unavailable || !test.attempted
+        ? 'unverified'
+        : !test.success
+        ? 'fail'
+        : baselineReproduced && trustedExecutionProvider
+        ? 'pass'
+        : 'warn',
     details: test.unavailable
       ? 'Host execution is disabled by default safety policy.'
       : !test.attempted
       ? test.reason || 'Runtime execution skipped.'
-      : test.success
-      ? `Runtime execution passed (exit ${test.exitCode ?? 0}, ${test.verificationKind || 'smoke'}).`
-      : test.timedOut
-      ? 'Runtime execution timed out.'
-      : `Runtime execution failed (exit ${test.exitCode ?? 1}).`,
+      : !test.success
+      ? test.timedOut
+        ? 'Runtime execution timed out.'
+        : `Runtime execution failed (exit ${test.exitCode ?? 1}).`
+      : !trustedExecutionProvider
+      ? `Untrusted or unknown execution provider (${executionProvider || 'unknown'}).`
+      : !baselineReproduced
+      ? 'Baseline original failure was not reproduced prior to verification.'
+      : `Executed cleanly by ${executionProvider} with baseline failure reproduced.`,
   });
 
   const generatedCount = test.generatedTests
@@ -147,22 +239,20 @@ export function evaluateCandidateReview(
     : 0;
   auditChecklist.push({
     id: 'test_coverage',
-    label: 'Regression & Edge-Case Assertion Strength',
-    status: !test.attempted || test.unavailable
-      ? 'unverified'
-      : test.verificationKind === 'assertion'
-      ? test.success
+    label: 'Behavioral & Regression Assertion Proof',
+    status:
+      !test.attempted || test.unavailable
+        ? 'unverified'
+        : decision.eligibleForVerified
         ? 'pass'
-        : 'fail'
-      : 'warn',
-    details:
-      test.verificationKind === 'assertion'
-        ? test.success
-          ? `Executed generated assertion checks (${generatedCount} regression/edge cases planned).`
-          : 'Generated regression/edge-case assertion checks failed.'
-        : test.attempted
-        ? `Passed smoke execution only (${generatedCount} regression/edge-case spec(s) drafted).`
-        : `Static checks only; ${generatedCount} regression/edge-case spec(s) drafted for local test verification.`,
+        : test.verificationKind === 'assertion' && !test.success
+        ? 'fail'
+        : 'warn',
+    details: decision.eligibleForVerified
+      ? `Verified ${passedTests}/${totalTests} behavioral & regression assertions (0 skipped, hashes consistent).`
+      : test.verificationKind === 'smoke' && test.success
+      ? `Smoke execution passed (exit 0) without behavioral assertions (${generatedCount} test spec(s) drafted); status stays unverified.`
+      : decision.reason,
   });
 
   // 1. Blocking defect left completely unfixed
@@ -180,6 +270,8 @@ export function evaluateCandidateReview(
       changeRequested: canRetryWithExecution,
       disposition: 'rejected',
       verificationStatus: test.attempted && !test.success ? 'failed' : 'no_candidate',
+      verificationClassification: 'no_candidate',
+      failedVerificationRequirements: decision.failedRequirements,
       summary: awaitingClarification
         ? fix.explanation ||
           `No safe automatic patch produced for "${defectTitle}"; clarification or manual review required.`
@@ -187,7 +279,7 @@ export function evaluateCandidateReview(
       remainingIssues: [defectTitle],
       recommendations: [
         ...(fix.clarificationRequested ? [fix.clarificationRequested] : []),
-        'Apply an explicit targeted fix for the reported defect and verify with unit tests.',
+        'Apply an explicit targeted fix for the reported defect and verify with behavioral assertions.',
       ],
       auditChecklist,
       riskLevel: 'high',
@@ -203,10 +295,12 @@ export function evaluateCandidateReview(
       changeRequested: true,
       disposition: 'rejected',
       verificationStatus: 'failed',
+      verificationClassification: 'failed_verification',
+      failedVerificationRequirements: decision.failedRequirements,
       summary: test.timedOut
         ? 'Candidate rejected because runtime verification timed out.'
         : test.verificationKind === 'assertion'
-        ? 'Candidate rejected because runtime assertion tests failed.'
+        ? 'Candidate rejected because runtime behavioral/regression assertion tests failed.'
         : 'Candidate rejected because runtime smoke execution failed.',
       remainingIssues: [
         test.stderr?.trim() || test.reason || `Execution exited with code ${test.exitCode ?? 1}.`,
@@ -223,7 +317,7 @@ export function evaluateCandidateReview(
     };
   }
 
-  // 3. Static candidate validation failed on a modified candidate (syntax regression / unresolved repairable AST defect / silent suppression / signature removal)
+  // 3. Static candidate validation failed on a modified candidate
   if (!staticValidation.passed && !codeUnchanged) {
     const failedLabels = staticValidation.checks
       .filter((c) => !c.passed)
@@ -233,6 +327,8 @@ export function evaluateCandidateReview(
       changeRequested: true,
       disposition: 'rejected',
       verificationStatus: 'failed',
+      verificationClassification: 'failed_verification',
+      failedVerificationRequirements: decision.failedRequirements,
       summary: `Candidate rejected by independent static validation audit (${failedLabels[0] || staticValidation.summary}).`,
       remainingIssues: failedLabels,
       recommendations: [
@@ -245,7 +341,7 @@ export function evaluateCandidateReview(
     };
   }
 
-  // 4. Runtime execution unavailable or skipped -> must stay unverified (never approve)
+  // 4. Runtime execution unavailable or skipped -> unverified (static assessment only)
   if (!test.attempted || test.unavailable) {
     const diagLabel =
       analysis.status === 'no_error'
@@ -262,51 +358,74 @@ export function evaluateCandidateReview(
       changeRequested: false,
       disposition: 'unverified',
       verificationStatus: codeUnchanged && analysis.status !== 'no_error' ? 'no_candidate' : 'unverified',
+      verificationClassification: decision.classification,
+      failedVerificationRequirements: decision.failedRequirements,
       summary: `${diagLabel}, but candidate verification could not be completed because ${execReason}.`,
       remainingIssues: [`Runtime verification unperformed (${execReason}).`],
       recommendations: [
         generatedCount > 0
           ? `Run the ${generatedCount} generated regression & edge-case tests locally before applying.`
-          : 'Run your local unit/integration test suite against the candidate before applying.',
+          : 'Run your local behavioral & regression test suite against the candidate before applying.',
       ],
       auditChecklist,
       riskLevel: 'medium',
-      independentAssessment: `Static checks passed (+${addedLines}/-${removedLines}); final behavioral verification remains unverified due to unavailable/skipped runtime execution.`,
+      independentAssessment: `Static assessment passed (+${addedLines}/-${removedLines}); final behavioral verification remains unverified due to unavailable/skipped runtime execution.`,
       diffSummary,
     };
   }
 
-  // 5. Runtime execution attempted & succeeded + static validation passed
-  const isAssertionVerified = test.verificationKind === 'assertion';
+  // 5. Runtime execution succeeded, but strict behavioral / regression / hash / provenance evidence is incomplete (e.g. smoke-only exit 0!)
+  if (!decision.eligibleForVerified) {
+    const isSmokeOnly = decision.classification === 'smoke_execution';
+    return {
+      approved: false,
+      changeRequested: false,
+      disposition: 'insufficient_evidence',
+      verificationStatus: 'unverified',
+      verificationClassification: decision.classification,
+      failedVerificationRequirements: decision.failedRequirements,
+      summary: isSmokeOnly
+        ? 'Smoke execution passed (exit 0), but behavioral and regression test evidence is insufficient — candidate remains UNVERIFIED.'
+        : `Runtime execution completed without complete verification proof (${decision.reason}); candidate remains UNVERIFIED.`,
+      remainingIssues: decision.failedRequirements,
+      recommendations: [
+        'Reproduce the baseline failure against the same test definitions and pass positive behavioral + regression assertions with 0 skipped tests.',
+      ],
+      auditChecklist,
+      riskLevel: 'medium',
+      independentAssessment: isSmokeOnly
+        ? `Smoke execution passed (+${addedLines}/-${removedLines}), but exit code 0 alone does not prove logical correctness (insufficient_evidence).`
+        : `Insufficient verification evidence: ${decision.reason}`,
+      diffSummary,
+    };
+  }
+
+  // 6. All strict invariants satisfied (baseline reproduced, behavioral + regression assertions passed, positive counts, 0 skipped, consistent hashes, trusted provider)
   return {
     approved: true,
     changeRequested: false,
     disposition: 'approved',
     verificationStatus: 'verified',
-    summary: isAssertionVerified
-      ? 'Candidate passed static validation and automated regression/edge-case assertion verification.'
-      : 'Candidate passed runtime smoke execution (exit 0) with static checks clean. Add full project tests for deeper coverage.',
+    verificationClassification: decision.classification,
+    failedVerificationRequirements: [],
+    summary: `Candidate verified: baseline failure reproduced, ${passedTests}/${totalTests} behavioral & regression assertions passed (0 skipped) under trusted execution.`,
     remainingIssues: [],
-    recommendations: isAssertionVerified
-      ? ['Archive generated regression cases into the repository test suite.']
-      : ['Confirm edge-case behavior with assertion-based unit tests.'],
+    recommendations: ['Archive generated regression cases into the repository test suite.'],
     auditChecklist,
-    riskLevel: isAssertionVerified ? 'low' : 'medium',
-    independentAssessment: isAssertionVerified
-      ? `Approved: diff (+${addedLines}/-${removedLines}) passed static validation and generated regression/edge-case assertions.`
-      : `Approved (smoke): diff (+${addedLines}/-${removedLines}) passed static checks and smoke run.`,
+    riskLevel: 'low',
+    independentAssessment: `Approved (${decision.classification}): diff (+${addedLines}/-${removedLines}) passed static validation, baseline reproduction, behavioral assertions, and regression checks.`,
     diffSummary,
   };
 }
 
 export async function runReviewerAgent(
-  ai: GoogleGenAI | null,
+  ai: AgentModel | null,
   language: string,
   originalCode: string,
   analysis: AnalysisResult,
   fix: FixResult,
   test: TestResult,
-  trace?: { requestId?: string; userId?: string; signal?: AbortSignal }
+  trace?: { requestId?: string; userId?: string; signal?: AbortSignal; workflowId?: string }
 ): Promise<ReviewResult> {
   if (trace?.signal?.aborted) {
     const err = new Error('Reviewer Agent aborted by caller.');
@@ -314,7 +433,9 @@ export async function runReviewerAgent(
     throw err;
   }
 
-  const evidenceGate = evaluateCandidateReview(originalCode, analysis, fix, test, language);
+  const evidenceGate = evaluateCandidateReview(originalCode, analysis, fix, test, language, {
+    expectedWorkflowId: trace?.workflowId,
+  });
 
   if (!ai) {
     return evidenceGate;
@@ -343,13 +464,16 @@ Explanation: ${fix.explanation}
 Static Candidate Validation:
 ${test.staticValidation ? JSON.stringify(test.staticValidation) : 'Evaluated by deterministic gate'}
 
-Tester Agent Results:
+Tester Agent Results & Verification Classification:
+Classification: ${evidenceGate.verificationClassification}
 Status: ${test.status || (test.attempted ? (test.success ? 'passed' : 'failed') : 'skipped')}
 Attempted Execution: ${test.attempted}
 Unavailable: ${Boolean(test.unavailable)}
 Verification Kind: ${test.verificationKind || 'none'}
+Baseline Reproduced: ${Boolean(test.baselineReproduced)}
+Test Counts: passed=${test.passedTests ?? 'unknown'}, total=${test.totalTests ?? 'unknown'}, skipped=${test.skippedTests ?? 'unknown'}
+Trusted Execution Provider: ${Boolean(test.trustedExecutionProvider)} (${test.executionProvider || 'unknown'})
 Exit Code: ${test.exitCode ?? 'N/A'}
-Timed Out: ${Boolean(test.timedOut)}
 Standard Output: ${test.stdout || '(None)'}
 Standard Error: ${test.stderr || '(None)'}
 Note/Reason: ${test.reason || 'None'}
@@ -389,15 +513,13 @@ Evaluate candidate disposition independently and return structured JSON.
 
     const parsed = JSON.parse(text);
 
-    // Deterministic gate overrides LLM optimism whenever execution failed, static validation failed, was skipped/unavailable, or defect wasn't fixed
+    // Deterministic gate ALWAYS overrides optimistic LLM claims when behavioral/regression/hash/provider/baseline proof is missing
     const approved = evidenceGate.approved && Boolean(parsed.approved);
     const disposition: ReviewResult['disposition'] = approved
       ? 'approved'
-      : evidenceGate.disposition === 'rejected' || !Boolean(parsed.approved)
-      ? evidenceGate.disposition === 'unverified'
-        ? 'unverified'
-        : 'rejected'
-      : 'unverified';
+      : evidenceGate.disposition === 'unverified' || evidenceGate.disposition === 'insufficient_evidence'
+      ? evidenceGate.disposition
+      : 'rejected';
 
     const changeRequested =
       !approved &&
@@ -411,6 +533,8 @@ Evaluate candidate disposition independently and return structured JSON.
       changeRequested,
       disposition,
       verificationStatus: evidenceGate.verificationStatus,
+      verificationClassification: evidenceGate.verificationClassification,
+      failedVerificationRequirements: evidenceGate.failedVerificationRequirements,
       summary: approved
         ? String(parsed.summary || evidenceGate.summary)
         : evidenceGate.summary,
