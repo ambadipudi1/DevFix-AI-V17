@@ -11,6 +11,8 @@ export interface RawExecutionResult {
   unsupported?: boolean;
   unavailable?: boolean;
   reason?: string;
+  executionProvider?: string;
+  trustedProvider?: boolean;
 }
 
 export const codeExecutionTool = {
@@ -47,6 +49,8 @@ export const codeExecutionTool = {
       timedOut: res.timedOut,
       unavailable: res.unavailable,
       reason: res.reason || res.error,
+      executionProvider: res.executionProvider,
+      trustedProvider: res.trustedProvider,
     };
   },
 };

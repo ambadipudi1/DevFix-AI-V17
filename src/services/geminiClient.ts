@@ -1,4 +1,4 @@
-import { GoogleGenAI } from '@google/genai';
+import { type AgentModel, LocalModel } from '../../server/services/localModel';
 import {
   callGeminiWithRetry as serverCallGemini,
   classifyGeminiError,
@@ -12,7 +12,7 @@ export type { GeminiFailureKind };
  * Client-facing adapter delegating to the unified server-side Gemini Caller policy.
  */
 export async function callGeminiWithRetry(
-  ai: GoogleGenAI,
+  ai: AgentModel,
   params: any,
   maxRetries = 2,
   requestId = 'agent_call',
@@ -20,5 +20,6 @@ export async function callGeminiWithRetry(
   timeoutMs?: number,
   signal?: AbortSignal
 ): Promise<any> {
+  if(ai instanceof LocalModel)return ai.generate(params,signal);
   return serverCallGemini(ai, params, maxRetries, requestId, agentName, timeoutMs, signal);
 }

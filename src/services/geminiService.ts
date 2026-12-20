@@ -15,6 +15,7 @@ export interface DebugRequestPayload {
 }
 
 export interface FollowUpRequestPayload {
+  externalAiConsent?: boolean;
   language: SupportedLanguage;
   originalCode: string;
   description?: string;

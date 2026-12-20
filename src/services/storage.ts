@@ -73,7 +73,12 @@ export function mapServerRecordToDebugSession(rec: ServerDebugSessionRecord): De
           : effectiveVerification === 'failed'
           ? 'failed'
           : 'skipped',
-      verificationKind: rec.verificationPassed || effectiveVerification === 'failed' ? 'smoke' : 'none',
+      verificationKind:
+        effectiveVerification === 'verified' && rec.verificationPassed
+          ? 'assertion'
+          : rec.verificationPassed || effectiveVerification === 'failed'
+          ? 'smoke'
+          : 'none',
     },
     review: {
       approved: Boolean(rec.verificationPassed && effectiveVerification === 'verified'),
@@ -86,14 +91,14 @@ export function mapServerRecordToDebugSession(rec: ServerDebugSessionRecord): De
       verificationStatus: effectiveVerification,
       summary:
         effectiveVerification === 'verified' && rec.verificationPassed
-          ? 'Smoke verified during recorded backend session.'
+          ? 'Behavioral and regression assertions verified during recorded backend session.'
           : effectiveVerification === 'failed'
           ? 'Runtime verification failed during recorded session.'
           : effectiveVerification === 'no_candidate'
           ? 'No candidate patch was produced.'
           : effectiveVerification === 'cancelled'
           ? 'Session was cancelled before completion.'
-          : 'Saved without verified runtime execution.',
+          : 'Saved without verified behavioral runtime execution.',
       remainingIssues: [],
       recommendations: [],
     },
