@@ -1,3 +1,4 @@
+import {ProjectReview,GitHubInput} from '../components/ProjectReview';
 import React, { useState, useEffect, useRef } from 'react';
 import {
   FolderGit2,
@@ -98,12 +99,10 @@ export const RepositoryDebuggerPage: React.FC = () => {
   const [isLoadingFile, setIsLoadingFile] = useState(false);
 
   // Issue & Pipeline State
-  const [issueDescription, setIssueDescription] = useState(
-    'Login API returns HTTP 500 when email is empty instead of returning 400 Bad Request.'
-  );
-  const [errorLogs, setErrorLogs] = useState(
-    'Error: Database lookup requires non-empty email string.\n    at findUserByEmail (authService.js:9)\n    at handleLogin (auth.js:8)'
-  );
+  const [issueDescription,setIssueDescription]=useState('');
+  const [errorLogs,setErrorLogs]=useState('');
+  const pythonProject = !!selectedRepo && (selectedRepo.languages.some(l=>l.toLowerCase()==='python')||fileList.some(f=>f.endsWith('.py')));
+  useEffect(()=>{setIssueDescription('');setErrorLogs('')},[selectedRepo?.id]);
   const [isRunningPipeline, setIsRunningPipeline] = useState(false);
   const [activeWorkflow, setActiveWorkflow] = useState<WorkflowStep[]>([]);
   const [diagnosisResult, setDiagnosisResult] = useState<DiagnosisResult | null>(null);
@@ -573,6 +572,15 @@ export const RepositoryDebuggerPage: React.FC = () => {
           </div>
         </div>
 
+        {isAuthenticated&&<GitHubInput onImport={async url=>{
+          setStatusError(null);
+          try{
+            const r=await authFetch('/api/repositories/import-github',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({url})});
+            const j=await r.json();
+            if(!r.ok)throw Error(j.error?.message||j.error);
+            resetDiagnosisAndFiles();setSelectedRepo(j.data);await fetchRepositories();
+          }catch(e){setStatusError(String(e))}
+        }}/>}
         {/* Repository Selector Bar */}
         {selectedRepo && (
           <div className="mt-6 pt-6 border-t border-slate-800 flex flex-wrap items-center justify-between gap-4 font-mono text-xs">
@@ -628,7 +636,7 @@ export const RepositoryDebuggerPage: React.FC = () => {
             <span className="break-words">{statusError}</span>
           </div>
           <div className="flex items-center gap-2 shrink-0">
-            {selectedRepo && isAuthenticated && !isRunningPipeline && (
+            {!pythonProject && selectedRepo && isAuthenticated && !isRunningPipeline && (
               <button
                 type="button"
                 onClick={handleStartDiagnosis}
@@ -714,7 +722,7 @@ export const RepositoryDebuggerPage: React.FC = () => {
                     'Error: Database lookup requires non-empty email string.\n    at findUserByEmail (authService.js:9)\n    at handleLogin (auth.js:8)'
                   );
                 }}
-                className="text-[11px] font-mono text-cyan-400 hover:text-cyan-300 transition-colors"
+                hidden={pythonProject} className="text-[11px] font-mono text-cyan-400 hover:text-cyan-300 transition-colors"
               >
                 Reset to Auth-API Demo Bug
               </button>
@@ -746,6 +754,7 @@ export const RepositoryDebuggerPage: React.FC = () => {
               </div>
             </div>
 
+            {pythonProject && selectedRepo ? <ProjectReview key={selectedRepo.id} repo={selectedRepo.id} description={[issueDescription,errorLogs].filter(Boolean).join('\n')} /> :
             <div className="flex flex-wrap justify-end gap-2 pt-2">
               {isRunningPipeline && (
                 <button
@@ -766,7 +775,7 @@ export const RepositoryDebuggerPage: React.FC = () => {
                 {isRunningPipeline ? <RotateCw className="w-4 h-4 animate-spin" /> : <Play className="w-4 h-4" />}
                 {isRunningPipeline ? 'Diagnosis Pipeline Running...' : 'Run Repository Diagnosis'}
               </button>
-            </div>
+            </div>}
           </div>
 
           {activeWorkflow.length > 0 && (
@@ -942,6 +951,9 @@ export const RepositoryDebuggerPage: React.FC = () => {
                 </span>
                 <span>
                   Failed: {diagnosisResult.regression?.failedTests !== null && diagnosisResult.regression?.failedTests !== undefined ? diagnosisResult.regression.failedTests : 'Unknown'}
+                </span>
+                <span>
+                  Skipped: {diagnosisResult.regression?.skippedTests !== null && diagnosisResult.regression?.skippedTests !== undefined ? diagnosisResult.regression.skippedTests : 'Unknown'}
                 </span>
                 <span>
                   Exit: {diagnosisResult.regression?.exitCode !== null && diagnosisResult.regression?.exitCode !== undefined ? diagnosisResult.regression.exitCode : 'N/A'}

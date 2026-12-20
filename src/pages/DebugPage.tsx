@@ -58,8 +58,10 @@ export const DebugPage: React.FC<DebugPageProps> = ({ initialSession, onSessionS
   );
   const [mcpStatus, setMcpStatus] = useState<'Connected' | 'Disconnected' | 'Checking'>('Checking');
   const [mcpToolsCount, setMcpToolsCount] = useState<number>(0);
+  const [localModel,setLocalModel]=useState(false);
+  const [isolatedPython,setIsolated]=useState(false);
   const [geminiConfigured, setGeminiConfigured] = useState<boolean | null>(null);
-  const [externalAiConsent, setExternalAiConsent] = useState<boolean>(true);
+  const [externalAiConsent, setExternalAiConsent] = useState<boolean>(false);
   const [hostExecutionEnabled, setHostExecutionEnabled] = useState<boolean>(false);
 
   const [isAnalyzing, setIsAnalyzing] = useState(false);
@@ -94,6 +96,8 @@ export const DebugPage: React.FC<DebugPageProps> = ({ initialSession, onSessionS
               ? 'Connected'
               : 'Disconnected'
           );
+          setLocalModel(!!depsRes.capabilities?.localModel);
+          setIsolated(!!depsRes.capabilities?.isolatedPythonConfigured);
           setGeminiConfigured(Boolean(depsRes.capabilities?.geminiConfigured ?? depsRes.modelRouter?.geminiConfigured));
           setHostExecutionEnabled(Boolean(depsRes.capabilities?.hostExecutionEnabled));
         } else if (mcpInfo.status === 'Connected') {
@@ -331,13 +335,13 @@ export const DebugPage: React.FC<DebugPageProps> = ({ initialSession, onSessionS
               ? 'Checking analyzer engine...'
               : geminiConfigured && externalAiConsent
               ? 'Gemini AI + Static AST Analyzer'
-              : geminiConfigured && !externalAiConsent
+              : localModel ? 'Local model configured · AST fallback' : geminiConfigured && !externalAiConsent
               ? 'Local Static AST Only (External AI Disabled)'
               : 'Static AST Analyzer Active (Offline / No Gemini Key)'}
           </span>
           <span className="text-slate-500">•</span>
           <span className={hostExecutionEnabled ? 'text-amber-300' : 'text-slate-400'}>
-            {hostExecutionEnabled ? 'Host Execution Enabled' : 'Host Execution Disabled (Read-Only)'}
+            {hostExecutionEnabled ? 'Host Execution Enabled' : isolatedPython ? 'Isolated Python configured' : 'Static checks · execution off'}
           </span>
         </div>
         <div className="text-slate-400 text-[11px] flex items-center gap-1.5">
@@ -421,6 +425,7 @@ export const DebugPage: React.FC<DebugPageProps> = ({ initialSession, onSessionS
             <>
               <DebugResultView result={result} onApplyCode={handleApplyCode} />
               <FollowUpChat
+                externalAiConsent={externalAiConsent}
                 language={language}
                 originalCode={code}
                 description={description}
