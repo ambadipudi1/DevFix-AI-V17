@@ -13,6 +13,7 @@ import { DebuggingResult, FollowUpMessage, SupportedLanguage } from '../types';
 import { geminiService } from '../services/geminiService';
 
 interface FollowUpChatProps {
+  externalAiConsent?: boolean;
   language: SupportedLanguage;
   originalCode: string;
   description: string;
@@ -29,6 +30,7 @@ const QUICK_PROMPTS = [
 ];
 
 export const FollowUpChat: React.FC<FollowUpChatProps> = ({
+  externalAiConsent,
   language,
   originalCode,
   description,
@@ -67,6 +69,7 @@ export const FollowUpChat: React.FC<FollowUpChatProps> = ({
         description,
         debuggingResult,
         question: textToSend.trim(),
+        externalAiConsent,
         history: historyPayload,
       });
 

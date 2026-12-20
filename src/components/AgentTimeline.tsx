@@ -281,17 +281,18 @@ export const AgentTimeline: React.FC<AgentTimelineProps> = ({
                       </span>
                       <p
                         className={`font-semibold ${
-                          review.approved
+                          review.approved && review.verificationStatus === 'verified'
                             ? 'text-emerald-400'
-                            : review.disposition === 'unverified'
+                            : review.disposition === 'unverified' ||
+                              review.disposition === 'insufficient_evidence'
                             ? 'text-amber-300'
                             : 'text-rose-400'
                         }`}
                       >
-                        {review.approved
-                          ? test?.verificationKind === 'assertion'
-                            ? 'APPROVED (ASSERTION VERIFIED)'
-                            : 'APPROVED (SMOKE VERIFIED)'
+                        {review.approved && review.verificationStatus === 'verified'
+                          ? 'APPROVED (BEHAVIORAL & REGRESSION VERIFIED)'
+                          : review.disposition === 'insufficient_evidence'
+                          ? 'INSUFFICIENT EVIDENCE (UNVERIFIED — SMOKE / INCOMPLETE)'
                           : review.disposition === 'unverified'
                           ? 'UNVERIFIED (RUNTIME CHECK UNAVAILABLE OR SKIPPED)'
                           : 'REJECTED FOR REVISION'}

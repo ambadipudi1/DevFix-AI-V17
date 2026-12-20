@@ -22,6 +22,7 @@ import {
 } from 'lucide-react';
 import { DebuggingResult, EvidenceStatus, StructuredFinding } from '../types';
 import { LiveWebPreview } from './LiveWebPreview';
+import { enforceDebuggingResultVerification } from '../agents/verification/verificationPolicy';
 
 interface DebugResultViewProps {
   result: DebuggingResult;
@@ -124,18 +125,26 @@ export const DebugResultView: React.FC<DebugResultViewProps> = ({ result, onAppl
     ])
   );
 
-  const vStatus = result.verificationStatus || rev?.verificationStatus;
+  const enforcedVerification = enforceDebuggingResultVerification(result);
+  const vStatus = enforcedVerification.verificationStatus;
   const vReport = result.verificationReport || result.test?.verificationReport;
   const staticVal = vReport?.staticValidation || result.test?.staticValidation;
   const generatedTests = vReport?.generatedTests || result.test?.generatedTests;
   const discoveredTests = vReport?.testDiscovery || result.test?.discoveredTests;
   const auditChecklist = rev?.auditChecklist || [];
 
-  const isAssertionVerified = Boolean(
-    rev?.approved && exec?.attempted && exec?.success && exec?.verificationKind === 'assertion'
+  const isStrictlyVerified = Boolean(
+    enforcedVerification.decision.eligibleForVerified &&
+      vStatus === 'verified' &&
+      rev?.approved
   );
-  const isSmokeVerified = Boolean(
-    rev?.approved && exec?.attempted && exec?.success && vStatus !== 'no_candidate'
+  const isSmokePassedOnly = Boolean(
+    !isStrictlyVerified &&
+      exec?.attempted &&
+      exec?.success &&
+      !exec?.unavailable &&
+      (exec?.verificationKind === 'smoke' ||
+        enforcedVerification.decision.classification === 'smoke_execution')
   );
   const isCleanNoIssue =
     result.status === 'no_error' &&
@@ -154,13 +163,11 @@ export const DebugResultView: React.FC<DebugResultViewProps> = ({ result, onAppl
     rev?.disposition === 'rejected' ||
     Boolean(exec?.attempted && !exec?.success);
 
-  const statusConfig = isSmokeVerified
+  const statusConfig = isStrictlyVerified
     ? {
         label: isCleanNoIssue
-          ? 'NO ACTIONABLE ISSUE FOUND (SMOKE PASSED)'
-          : isAssertionVerified
-          ? 'CANDIDATE FIX (ASSERTION VERIFIED)'
-          : 'CANDIDATE FIX (SMOKE VERIFIED)',
+          ? 'NO ACTIONABLE ISSUE FOUND (VERIFIED)'
+          : 'CANDIDATE FIX (BEHAVIORAL & REGRESSION VERIFIED)',
         bg: 'bg-emerald-950/60 border-emerald-600/50 text-emerald-300',
         icon: CheckCircle2,
         glow: 'shadow-emerald-900/20',
@@ -174,7 +181,9 @@ export const DebugResultView: React.FC<DebugResultViewProps> = ({ result, onAppl
       }
     : isCleanNoIssue
     ? {
-        label: 'NO ACTIONABLE ISSUE FOUND (UNVERIFIED)',
+        label: isSmokePassedOnly
+          ? 'NO ACTIONABLE ISSUE FOUND (SMOKE PASSED — UNVERIFIED)'
+          : 'NO ACTIONABLE ISSUE FOUND (UNVERIFIED)',
         bg: 'bg-emerald-950/40 border-emerald-700/40 text-emerald-200',
         icon: CheckCircle2,
         glow: 'shadow-emerald-900/10',
@@ -199,6 +208,13 @@ export const DebugResultView: React.FC<DebugResultViewProps> = ({ result, onAppl
         bg: 'bg-rose-950/60 border-rose-600/50 text-rose-300',
         icon: AlertCircle,
         glow: 'shadow-rose-900/20',
+      }
+    : isSmokePassedOnly
+    ? {
+        label: 'SMOKE PASSED — UNVERIFIED (NO BEHAVIORAL ASSERTIONS)',
+        bg: 'bg-amber-950/60 border-amber-600/50 text-amber-300',
+        icon: AlertTriangle,
+        glow: 'shadow-amber-900/20',
       }
     : {
         label: 'CANDIDATE FIX GENERATED (UNVERIFIED)',
@@ -234,17 +250,19 @@ export const DebugResultView: React.FC<DebugResultViewProps> = ({ result, onAppl
             {rev && (
               <span
                 className={`px-2.5 py-0.5 rounded font-bold border flex items-center gap-1 ${
-                  rev.approved
+                  isStrictlyVerified
                     ? 'bg-emerald-950/90 text-emerald-300 border-emerald-600/60'
-                    : rev.disposition === 'unverified'
+                    : rev.disposition === 'unverified' || rev.disposition === 'insufficient_evidence' || isSmokePassedOnly
                     ? 'bg-amber-950/90 text-amber-300 border-amber-600/60'
                     : 'bg-rose-950/90 text-rose-300 border-rose-600/60'
                 }`}
               >
                 <ShieldCheck className="w-3.5 h-3.5" />
                 Reviewer:{' '}
-                {rev.approved
+                {isStrictlyVerified
                   ? 'APPROVED'
+                  : rev.disposition === 'insufficient_evidence' || isSmokePassedOnly
+                  ? 'INSUFFICIENT EVIDENCE'
                   : rev.disposition === 'unverified'
                   ? 'UNVERIFIED'
                   : 'NEEDS REVIEW'}
@@ -350,17 +368,19 @@ export const DebugResultView: React.FC<DebugResultViewProps> = ({ result, onAppl
           </p>
           <span
             className={`text-[11px] font-mono font-bold mt-2 block ${
-              result.review?.approved
+              isStrictlyVerified
                 ? 'text-emerald-400'
-                : result.review?.disposition === 'unverified'
+                : result.review?.disposition === 'unverified' ||
+                  result.review?.disposition === 'insufficient_evidence' ||
+                  isSmokePassedOnly
                 ? 'text-amber-300'
                 : 'text-rose-400'
             }`}
           >
-            {result.review?.approved
-              ? isAssertionVerified
-                ? '✓ Approved (Assertion Verified)'
-                : '✓ Approved (Smoke Check)'
+            {isStrictlyVerified
+              ? '✓ Approved (Behavioral & Regression Verified)'
+              : result.review?.disposition === 'insufficient_evidence' || isSmokePassedOnly
+              ? '○ Insufficient Evidence (Smoke Only / Unverified)'
               : result.review?.disposition === 'unverified'
               ? '○ Unverified (No Runtime Check)'
               : '✗ Needs Revision'}
@@ -815,16 +835,14 @@ export const DebugResultView: React.FC<DebugResultViewProps> = ({ result, onAppl
           <div className="flex items-center gap-2">
             <span
               className={`w-2.5 h-2.5 rounded-full ${
-                isSmokeVerified
-                  ? 'bg-emerald-400'
-                  : isCleanNoIssue
+                isStrictlyVerified || isCleanNoIssue
                   ? 'bg-emerald-400'
                   : 'bg-amber-400'
               }`}
             ></span>
             <span
               className={`text-xs font-mono font-semibold uppercase tracking-wider flex items-center gap-1.5 ${
-                isSmokeVerified || isCleanNoIssue
+                isStrictlyVerified || isCleanNoIssue
                   ? 'text-emerald-400'
                   : isNoCandidate || isRejected
                   ? 'text-rose-300'
@@ -832,14 +850,16 @@ export const DebugResultView: React.FC<DebugResultViewProps> = ({ result, onAppl
               }`}
             >
               <Code className="w-3.5 h-3.5" />
-              {isSmokeVerified
-                ? 'Candidate Code (Smoke Verified)'
+              {isStrictlyVerified
+                ? 'Candidate Code (Behavioral & Regression Verified)'
                 : isCleanNoIssue
                 ? 'Source Unchanged (No Defects Found)'
                 : isNoCandidate
                 ? 'Source Unchanged (No Candidate Diff)'
                 : isRejected
                 ? 'Candidate Code (Verification Failed)'
+                : isSmokePassedOnly
+                ? 'Candidate Code (Smoke Passed — Unverified)'
                 : 'Candidate Code (Unverified Proposal)'}
             </span>
           </div>

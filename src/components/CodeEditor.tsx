@@ -57,7 +57,7 @@ export const CodeEditor: React.FC<CodeEditorProps> = ({
   isAnalyzing,
   activeStep,
   geminiConfigured,
-  externalAiConsent = true,
+  externalAiConsent = false,
   setExternalAiConsent,
 }) => {
   const [techCategory, setTechCategory] = useState<'all' | 'python' | 'javascript' | 'html' | 'css'>('all');
