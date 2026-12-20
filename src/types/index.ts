@@ -345,10 +345,71 @@ export interface StaticCandidateValidationReport {
   summary: string;
 }
 
+export type VerificationClassification =
+  | 'static_assessment'
+  | 'smoke_execution'
+  | 'behavioral_verification'
+  | 'regression_verification'
+  | 'insufficient_evidence'
+  | 'failed_verification'
+  | 'no_candidate'
+  | 'cancelled';
+
+export interface VerificationEvidenceInput {
+  cancelled?: boolean;
+  noCandidate?: boolean;
+  hasValidNonEmptyCandidate: boolean;
+  staticValidationPassed?: boolean;
+  candidateModified?: boolean;
+  originalSourceHash?: string;
+  expectedOriginalSourceHash?: string;
+  candidateSourceHash?: string;
+  expectedCandidateSourceHash?: string;
+  workflowId?: string;
+  expectedWorkflowId?: string;
+  executionAttempted: boolean;
+  executionUnavailable?: boolean;
+  executionProvider?: string;
+  trustedExecutionProvider?: boolean;
+  baselineReproduced: boolean;
+  candidateRuntimeSuccess: boolean;
+  verificationKind?: VerificationKind;
+  behavioralTestsPassed: boolean;
+  regressionTestsPassed: boolean;
+  totalTests: number | null | undefined;
+  passedTests: number | null | undefined;
+  failedTests: number | null | undefined;
+  skippedTests: number | null | undefined;
+  regressionsDetected?: number;
+  baselineTestDefinitionHash?: string;
+  candidateTestDefinitionHash?: string;
+  testDefinitionsConsistent?: boolean;
+  untrustedSentinelForged?: boolean;
+  requireReviewerApproval?: boolean;
+  reviewerApproved?: boolean;
+  reviewerRejected?: boolean;
+}
+
+export interface VerificationDecisionResult {
+  verificationStatus: VerificationStatus;
+  classification: VerificationClassification;
+  eligibleForVerified: boolean;
+  reviewerDisposition: 'approved' | 'unverified' | 'insufficient_evidence' | 'rejected';
+  reviewerApproved: boolean;
+  failedRequirements: string[];
+  satisfiedRequirements: string[];
+  reason: string;
+}
+
 export interface DeterministicVerificationReport {
+  workflowId?: string;
   workflowAttempt: number;
   language: string;
+  originalSourceHash?: string;
+  candidateSourceHash?: string;
   overallVerdict: VerificationStatus;
+  classification?: VerificationClassification;
+  verificationDecision?: VerificationDecisionResult;
   staticValidation: StaticCandidateValidationReport;
   testDiscovery: TestDiscoveryReport;
   generatedTests: GeneratedTestSuite;
@@ -364,6 +425,19 @@ export interface DeterministicVerificationReport {
     reason?: string;
     assertionSuiteExecuted?: boolean;
     assertionSuitePassed?: boolean;
+    regressionTestsPassed?: boolean;
+    baselineAttempted?: boolean;
+    baselineReproduced?: boolean;
+    totalTests?: number | null;
+    passedTests?: number | null;
+    failedTests?: number | null;
+    skippedTests?: number | null;
+    executionProvider?: string;
+    trustedExecutionProvider?: boolean;
+    baselineTestDefinitionHash?: string;
+    candidateTestDefinitionHash?: string;
+    testDefinitionsConsistent?: boolean;
+    untrustedSentinelForged?: boolean;
   };
   generatedAt: string;
 }
@@ -389,6 +463,22 @@ export interface TestResult {
   attempt: number;
   attempts?: number;
   reason?: string;
+  workflowId?: string;
+  originalSourceHash?: string;
+  candidateSourceHash?: string;
+  executionProvider?: string;
+  trustedExecutionProvider?: boolean;
+  baselineReproduced?: boolean;
+  behavioralTestsPassed?: boolean;
+  regressionTestsPassed?: boolean;
+  totalTests?: number | null;
+  passedTests?: number | null;
+  failedTests?: number | null;
+  skippedTests?: number | null;
+  baselineTestDefinitionHash?: string;
+  candidateTestDefinitionHash?: string;
+  testDefinitionsConsistent?: boolean;
+  untrustedSentinelForged?: boolean;
   staticValidation?: StaticCandidateValidationReport;
   generatedTests?: GeneratedTestSuite;
   discoveredTests?: TestDiscoveryReport;
@@ -398,8 +488,10 @@ export interface TestResult {
 export interface ReviewResult {
   approved: boolean;
   changeRequested?: boolean;
-  disposition?: 'approved' | 'unverified' | 'rejected';
+  disposition?: 'approved' | 'unverified' | 'insufficient_evidence' | 'rejected';
   verificationStatus?: VerificationStatus;
+  verificationClassification?: VerificationClassification;
+  failedVerificationRequirements?: string[];
   summary: string;
   remainingIssues: string[];
   recommendations: string[];
@@ -460,6 +552,8 @@ export interface CandidatePatchRecord {
 
 export interface TestEvidenceRecord {
   attempt: number;
+  workflowId?: string;
+  originalSourceHash?: string;
   candidateSourceHash: string;
   attempted: boolean;
   success: boolean;
@@ -476,6 +570,19 @@ export interface TestEvidenceRecord {
   staticValidationPassed?: boolean;
   generatedTestCount?: number;
   discoveredTestCount?: number;
+  executionProvider?: string;
+  trustedExecutionProvider?: boolean;
+  baselineReproduced?: boolean;
+  behavioralTestsPassed?: boolean;
+  regressionTestsPassed?: boolean;
+  totalTests?: number | null;
+  passedTests?: number | null;
+  failedTests?: number | null;
+  skippedTests?: number | null;
+  baselineTestDefinitionHash?: string;
+  candidateTestDefinitionHash?: string;
+  testDefinitionsConsistent?: boolean;
+  untrustedSentinelForged?: boolean;
   verificationReport?: DeterministicVerificationReport;
 }
 
