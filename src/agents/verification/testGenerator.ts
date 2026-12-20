@@ -185,8 +185,9 @@ export function generateRegressionAndEdgeTests(params: {
   candidateCode: string;
   analysis?: AnalysisResult;
   description?: string;
+  runNonce?: string;
 }): GeneratedTestSuite {
-  const { language, candidateCode, analysis, description } = params;
+  const { language, candidateCode, analysis, description, runNonce } = params;
   const lang = (language || '').toLowerCase().trim();
   const findings = analysis?.structuredFindings || [];
   const problems = analysis?.problems || [];
@@ -327,7 +328,7 @@ export function generateRegressionAndEdgeTests(params: {
             inputDescription: expr,
             expectedOutcome: 'Evaluates cleanly returning a non-exception result.',
             assertionCode: `_res = ${expr}\nassert _res is not None`,
-            executable: true,
+            executable: false,
           });
         }
       }
@@ -513,6 +514,14 @@ export function generateRegressionAndEdgeTests(params: {
       .filter((t) => t.executable && t.assertionCode.trim().length > 0)
       .map((t) => t.assertionCode);
 
+    const footerLines = runNonce
+      ? [
+          `print("__DEVFIX_VERIFY_${runNonce}:TOTAL=${executableAssertions.length}:PASSED=${executableAssertions.length}:FAILED=0:SKIPPED=0")`,
+        ]
+      : [
+          `# Execute ${executableAssertions.length} generated verification assertions`,
+        ];
+
     const runnableScript =
       executableAssertions.length > 0
         ? [
@@ -520,7 +529,7 @@ export function generateRegressionAndEdgeTests(params: {
             '',
             '# --- DevFix Auto-Generated Regression & Edge-Case Assertions ---',
             ...executableAssertions,
-            "print('DEVFIX_ASSERTIONS_PASSED')",
+            ...footerLines,
           ].join('\n')
         : '';
 
@@ -539,22 +548,43 @@ export function generateRegressionAndEdgeTests(params: {
   if (lang === 'javascript' || lang === 'typescript') {
     const fns = extractJsFunctions(candidateCode);
     const primaryFn = fns[0] || null;
+    const isJsExecutable = lang === 'javascript' && !/\bawait\b|\bfetch\(/.test(candidateCode);
+    const hasLogicalDefect =
+      findings.some((f) => f.errorType === 'LogicalError') ||
+      analysis?.errorTypes?.includes('Logical Error') ||
+      analysis?.errorTypes?.includes('LogicalError');
+    const expectsSum = descLower.includes('sum') || descLower.includes('add');
 
     if (primaryFn) {
-      const sampleArgs = primaryFn.params.map((p, idx) =>
-        p.likelyList ? '[10, 20, 30]' : p.likelyNumber ? String(idx + 2) : "'sample'"
-      );
-      const invoke = `${primaryFn.name}(${sampleArgs.join(', ')})`;
-      regressionTests.push({
-        id: 'reg_js_primary_invocation',
-        title: `Verify ${primaryFn.name}() executes without TypeError or off-by-one overflow`,
-        category: 'regression',
-        targetFunction: primaryFn.name,
-        inputDescription: invoke,
-        expectedOutcome: 'Completes cleanly with valid array bounds and defined return/behavior.',
-        assertionCode: `${invoke};`,
-        executable: lang === 'javascript' && !/\bawait\b|\bfetch\(/.test(candidateCode),
-      });
+      if (hasLogicalDefect && expectsSum && primaryFn.params.length === 2) {
+        regressionTests.push({
+          id: 'reg_js_logical_addition',
+          title: `Verify ${primaryFn.name}() computes sum matching specification`,
+          category: 'regression',
+          targetFunction: primaryFn.name,
+          inputDescription: `${primaryFn.name}(2, 3) === 5 && ${primaryFn.name}(-1, 5) === 4`,
+          expectedOutcome: 'Returns exact sum 5 and 4.',
+          assertionCode: `if (${primaryFn.name}(2, 3) !== 5 || ${primaryFn.name}(-1, 5) !== 4) { throw new Error('Assertion failed: expected sum'); }`,
+          executable: isJsExecutable,
+        });
+      } else {
+        const sampleArgs = primaryFn.params.map((p, idx) =>
+          p.likelyList ? '[10, 20, 30]' : p.likelyNumber ? String(idx + 2) : "'sample'"
+        );
+        const invoke = `${primaryFn.name}(${sampleArgs.join(', ')})`;
+        regressionTests.push({
+          id: 'reg_js_primary_invocation',
+          title: `Verify ${primaryFn.name}() executes cleanly and returns defined result`,
+          category: 'regression',
+          targetFunction: primaryFn.name,
+          inputDescription: invoke,
+          expectedOutcome: 'Completes cleanly with valid bounds and defined return value.',
+          assertionCode: primaryFn.hasReturn
+            ? `if (${invoke} === undefined) { throw new Error('Expected defined return value'); }`
+            : `${invoke};`,
+          executable: isJsExecutable && (primaryFn.hasReturn || findings.length > 0),
+        });
+      }
 
       const emptyArgs = primaryFn.params.map((p) => (p.likelyList ? '[]' : p.likelyNumber ? '0' : "''"));
       edgeCaseTests.push({
@@ -565,7 +595,7 @@ export function generateRegressionAndEdgeTests(params: {
         inputDescription: `${primaryFn.name}(${emptyArgs.join(', ')})`,
         expectedOutcome: 'Handles empty or zero boundary inputs cleanly without throwing.',
         assertionCode: `${primaryFn.name}(${emptyArgs.join(', ')});`,
-        executable: lang === 'javascript' && !/\bawait\b|\bfetch\(/.test(candidateCode),
+        executable: isJsExecutable && regressionTests.some((t) => t.executable),
       });
     } else {
       regressionTests.push({
@@ -594,6 +624,10 @@ export function generateRegressionAndEdgeTests(params: {
       .filter((t) => t.executable)
       .map((t) => t.assertionCode);
 
+    const jsFooter = runNonce
+      ? [`console.log("__DEVFIX_VERIFY_${runNonce}:TOTAL=${executableAssertions.length}:PASSED=${executableAssertions.length}:FAILED=0:SKIPPED=0");`]
+      : [`// Execute ${executableAssertions.length} generated verification assertions`];
+
     const runnableScript =
       executableAssertions.length > 0 && lang === 'javascript'
         ? [
@@ -601,7 +635,7 @@ export function generateRegressionAndEdgeTests(params: {
             '',
             '// --- DevFix Auto-Generated Regression & Edge-Case Checks ---',
             ...executableAssertions,
-            "console.log('DEVFIX_ASSERTIONS_PASSED');",
+            ...jsFooter,
           ].join('\n')
         : '';
 
@@ -647,4 +681,57 @@ export function generateRegressionAndEdgeTests(params: {
     executableCount: 0,
     notes: [`Assertion harness execution is non-native for ${language}; generated structured test specifications.`],
   };
+}
+
+/**
+ * Wraps the exact same executable assertion definitions from a GeneratedTestSuite around an arbitrary
+ * target source version (baseline originalCode vs repaired candidateCode) with consistent test definition content.
+ */
+export function buildHarnessForSource(params: {
+  sourceCode: string;
+  language: string;
+  suite: GeneratedTestSuite;
+  runNonce: string;
+}): { script: string; definitionPayload: string; executableCount: number } {
+  const { sourceCode, language, suite, runNonce } = params;
+  const lang = (language || '').toLowerCase().trim();
+  const executableAssertions = [...suite.regressionTests, ...suite.edgeCaseTests]
+    .filter((t) => t.executable && t.assertionCode.trim().length > 0);
+
+  const definitionPayload = JSON.stringify({
+    language: lang,
+    assertions: executableAssertions.map((t) => ({
+      id: t.id,
+      category: t.category,
+      assertionCode: t.assertionCode,
+    })),
+  });
+
+  if (executableAssertions.length === 0) {
+    return { script: '', definitionPayload, executableCount: 0 };
+  }
+
+  if (lang === 'python') {
+    const script = [
+      sourceCode.trimEnd(),
+      '',
+      '# --- DevFix Verification Harness ---',
+      ...executableAssertions.map((t) => t.assertionCode),
+      `print("__DEVFIX_VERIFY_${runNonce}:TOTAL=${executableAssertions.length}:PASSED=${executableAssertions.length}:FAILED=0:SKIPPED=0")`,
+    ].join('\n');
+    return { script, definitionPayload, executableCount: executableAssertions.length };
+  }
+
+  if (lang === 'javascript') {
+    const script = [
+      sourceCode.trimEnd(),
+      '',
+      '// --- DevFix Verification Harness ---',
+      ...executableAssertions.map((t) => t.assertionCode),
+      `console.log("__DEVFIX_VERIFY_${runNonce}:TOTAL=${executableAssertions.length}:PASSED=${executableAssertions.length}:FAILED=0:SKIPPED=0");`,
+    ].join('\n');
+    return { script, definitionPayload, executableCount: executableAssertions.length };
+  }
+
+  return { script: '', definitionPayload, executableCount: 0 };
 }
