@@ -3,6 +3,7 @@ import path from 'path';
 import { mcpServer } from '../../../mcp-server/server';
 import { RepositoryRecord } from '../../../server/database/db';
 import { logger } from '../../../server/observability/logger';
+import { computeSha256 } from '../analysis/candidatePatchEngine';
 
 export interface ReproductionResult {
   attempted: boolean;
@@ -12,6 +13,9 @@ export interface ReproductionResult {
   output: string;
   exitCode?: number;
   summary: string;
+  executionProvider?: string;
+  trustedProvider?: boolean;
+  testDefinitionHash?: string;
 }
 
 export async function runBugReproducerAgent(
@@ -86,6 +90,7 @@ export async function runBugReproducerAgent(
   });
 
   const testData = mcpRes.data;
+  const testDefinitionHash = computeSha256(JSON.stringify({ command: chosenCommand }));
   if (testData?.unavailable) {
     return {
       attempted: false,
@@ -95,6 +100,9 @@ export async function runBugReproducerAgent(
       output: testData.stderr || testData.reason || 'Host execution disabled in read-only mode.',
       exitCode: -1,
       summary: `Host reproduction execution is unavailable in read-only mode for '${chosenCommand}'. Proceeding with static root-cause analysis.`,
+      executionProvider: testData?.executionProvider || 'unavailable',
+      trustedProvider: false,
+      testDefinitionHash,
     };
   }
 
@@ -111,5 +119,8 @@ export async function runBugReproducerAgent(
     summary: failedAsExpected
       ? `Bug successfully reproduced via '${chosenCommand}'. The command failed as expected, confirming the reported behavior.`
       : `Reproduction command '${chosenCommand}' completed without error. Inspecting logs for subtle failures.`,
+    executionProvider: testData?.executionProvider,
+    trustedProvider: Boolean(testData?.trustedProvider === true),
+    testDefinitionHash,
   };
 }

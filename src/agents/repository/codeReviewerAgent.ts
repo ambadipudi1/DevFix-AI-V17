@@ -31,12 +31,21 @@ export async function runCodeReviewerAgent(
   const combinedDiff = diffs.map((d) => d.unifiedDiff).join('\n\n').trim();
   const hasEffectiveDiff = diffs.length > 0 && combinedDiff.length > 0;
   const executionUnavailable = Boolean(testResult.unavailable || regressionResult.unavailable);
+  const noSkippedTests =
+    regressionResult.skippedTests !== null &&
+    regressionResult.skippedTests !== undefined &&
+    regressionResult.skippedTests === 0;
+  const trustedProviderOk =
+    testResult.trustedProvider === true &&
+    regressionResult.trustedExecutionProvider === true;
   const genuineTestCountsAvailable =
     regressionResult.totalTests !== null &&
     regressionResult.totalTests > 0 &&
     regressionResult.passedTests !== null &&
+    regressionResult.passedTests > 0 &&
     regressionResult.failedTests !== null &&
     regressionResult.failedTests === 0 &&
+    noSkippedTests &&
     regressionResult.verificationStatus === 'verified';
 
   const allTestsPassed =
@@ -47,7 +56,8 @@ export async function runCodeReviewerAgent(
     regressionResult.attempted &&
     regressionResult.success &&
     regressionResult.regressionsDetected === 0 &&
-    genuineTestCountsAvailable;
+    genuineTestCountsAvailable &&
+    trustedProviderOk;
 
   if (!hasEffectiveDiff) {
     return {
@@ -78,11 +88,15 @@ export async function runCodeReviewerAgent(
     };
   }
 
-  if (testResult.success && (!genuineTestCountsAvailable || regressionResult.verificationStatus === 'unverified')) {
+  if (testResult.success && (!genuineTestCountsAvailable || !trustedProviderOk || regressionResult.verificationStatus === 'unverified')) {
     const reason =
-      regressionResult.totalTests === 0
-        ? 'Regression runner collected 0 tests, which cannot verify candidate correctness.'
-        : 'Regression runner exited without parseable test counts; verification status remains unverified.';
+      !trustedProviderOk
+        ? 'Execution evidence did not come from a trusted test provider.'
+        : regressionResult.skippedTests !== null && regressionResult.skippedTests > 0
+        ? `Regression runner skipped ${regressionResult.skippedTests} required test(s); all required tests must run.`
+        : regressionResult.totalTests === 0 || regressionResult.passedTests === 0
+        ? 'Regression runner collected 0 passing tests, which cannot verify candidate correctness.'
+        : 'Regression runner exited without parseable positive test counts; verification status remains unverified.';
     return {
       approved: false,
       verified: false,
@@ -90,7 +104,7 @@ export async function runCodeReviewerAgent(
       riskLevel: 'medium',
       concerns: [reason],
       recommendations: [
-        'Configure a test runner reporting explicit test counts and verify non-zero passing assertions.',
+        'Configure a trusted test runner reporting non-zero passing assertions with zero skipped tests.',
       ],
     };
   }

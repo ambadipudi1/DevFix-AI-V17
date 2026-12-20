@@ -24,6 +24,7 @@ import { runCodeReviewerAgent, CodeReviewResult } from './codeReviewerAgent';
 import { FileDiff } from '../../../mcp-server/types';
 import { WorkflowState } from '../../types';
 import { createInitialWorkflowState, hashWorkflowSource } from '../workflowStateMachine';
+import { evaluateVerificationDecision } from '../verification/verificationPolicy';
 
 export interface RepositoryWorkflowEvent {
   stage:
@@ -361,34 +362,73 @@ export class RepositoryOrchestrator {
           diffData.combinedDiff &&
           diffData.combinedDiff.trim().length > 0
       );
+      const effectiveChangedFiles = hasEffectiveDiff
+        ? diffData.diffs.map((d: FileDiff) => d.file)
+        : [];
+      const effectiveSourceHash = hasEffectiveDiff
+        ? WorkspaceManager.computeSnapshotHash(repo.originalPath, effectiveChangedFiles)
+        : sourceSnapshotHash;
+      const effectiveCandidateHash = hasEffectiveDiff
+        ? WorkspaceManager.computeSnapshotHash(repo.workspacePath, effectiveChangedFiles)
+        : candidateSnapshotHash;
+
       const baselineReproduced = Boolean(reproduction.attempted && reproduction.failedAsExpected);
-      const hasValidTestCounts =
-        regression.totalTests !== null &&
-        regression.totalTests > 0 &&
-        regression.passedTests !== null &&
-        regression.failedTests !== null &&
-        regression.failedTests === 0 &&
-        regression.verificationStatus === 'verified';
+      const baselineDefHash = reproduction.testDefinitionHash || verification.testDefinitionHash;
+      const candidateDefHash = verification.testDefinitionHash;
+      const testDefinitionsConsistent = Boolean(
+        baselineDefHash &&
+          candidateDefHash &&
+          baselineDefHash === candidateDefHash &&
+          reproduction.command === verification.command
+      );
+      const executionProvider =
+        regression.executionProvider || verification.executionProvider || 'unavailable';
+      const trustedExecutionProvider = Boolean(
+        (reproduction.trustedProvider ?? true) &&
+          verification.trustedProvider === true &&
+          regression.trustedExecutionProvider === true
+      );
 
-      const isVerified =
-        hasEffectiveDiff &&
-        baselineReproduced &&
-        verification.attempted &&
-        verification.success &&
-        regression.attempted &&
-        regression.success &&
-        regression.regressionsDetected === 0 &&
-        hasValidTestCounts &&
-        review.approved &&
-        !executionUnavailable;
+      const centralDecision = evaluateVerificationDecision({
+        noCandidate: !hasEffectiveDiff,
+        hasValidNonEmptyCandidate: hasEffectiveDiff,
+        staticValidationPassed: true,
+        candidateModified: hasEffectiveDiff,
+        originalSourceHash: effectiveSourceHash,
+        expectedOriginalSourceHash: effectiveSourceHash,
+        candidateSourceHash: effectiveCandidateHash,
+        expectedCandidateSourceHash: effectiveCandidateHash,
+        workflowId: workflowState.workflowId,
+        expectedWorkflowId: workflowState.workflowId,
+        executionAttempted: Boolean(verification.attempted && regression.attempted),
+        executionUnavailable,
+        executionProvider,
+        trustedExecutionProvider,
+        baselineReproduced,
+        candidateRuntimeSuccess: Boolean(verification.success && regression.success),
+        verificationKind:
+          regression.attempted && verification.attempted ? 'assertion' : verification.attempted ? 'smoke' : 'none',
+        behavioralTestsPassed: Boolean(verification.attempted && verification.success),
+        regressionTestsPassed: Boolean(
+          regression.attempted &&
+            regression.success &&
+            regression.verificationStatus === 'verified'
+        ),
+        totalTests: regression.totalTests,
+        passedTests: regression.passedTests,
+        failedTests: regression.failedTests,
+        skippedTests: regression.skippedTests,
+        regressionsDetected: regression.regressionsDetected,
+        baselineTestDefinitionHash: baselineDefHash,
+        candidateTestDefinitionHash: candidateDefHash,
+        testDefinitionsConsistent,
+        requireReviewerApproval: true,
+        reviewerApproved: Boolean(review.approved),
+        reviewerRejected: !review.approved && !executionUnavailable && regression.verificationStatus === 'failed',
+      });
 
-      const verificationStatus: VerificationStatus = !hasEffectiveDiff
-        ? 'no_candidate'
-        : isVerified
-        ? 'verified'
-        : executionUnavailable || regression.verificationStatus === 'unverified'
-        ? 'unverified'
-        : 'failed';
+      const isVerified = centralDecision.eligibleForVerified && centralDecision.verificationStatus === 'verified';
+      const verificationStatus: VerificationStatus = centralDecision.verificationStatus;
 
       const sourceMutationAllowed = ExecutionPolicy.isSourceMutationEnabled();
       const sourceMutationPermission: 'allowed' | 'disabled' = sourceMutationAllowed ? 'allowed' : 'disabled';
@@ -410,6 +450,11 @@ export class RepositoryOrchestrator {
         exitCode: regression.exitCode,
         timedOut: regression.timedOut,
         verificationStatus,
+        executionProvider,
+        trustedExecutionProvider,
+        baselineTestDefinitionHash: baselineDefHash,
+        candidateTestDefinitionHash: candidateDefHash,
+        testDefinitionsConsistent,
         details: verification.summary,
       };
 
@@ -419,16 +464,6 @@ export class RepositoryOrchestrator {
         riskLevel: review.riskLevel,
         concerns: review.concerns,
       };
-
-      const effectiveChangedFiles = hasEffectiveDiff
-        ? diffData.diffs.map((d: FileDiff) => d.file)
-        : [];
-      const effectiveSourceHash = hasEffectiveDiff
-        ? WorkspaceManager.computeSnapshotHash(repo.originalPath, effectiveChangedFiles)
-        : sourceSnapshotHash;
-      const effectiveCandidateHash = hasEffectiveDiff
-        ? WorkspaceManager.computeSnapshotHash(repo.workspacePath, effectiveChangedFiles)
-        : candidateSnapshotHash;
 
       const eligibility = WorkspaceManager.evaluatePatchEligibility(
         repo,
@@ -494,7 +529,7 @@ export class RepositoryOrchestrator {
           : executionUnavailable
           ? 'Candidate patch diff was generated in the isolated workspace, but host command execution is disabled by default. Review the diff manually before enabling mutation.'
           : verificationStatus === 'unverified'
-          ? 'Candidate patch executed without verified non-zero test counts; verification remains unverified.'
+          ? centralDecision.reason || 'Candidate patch executed without full verified test evidence; verification remains unverified.'
           : isVerified
           ? readOnlyMode
             ? 'Candidate patch passed all runtime verification checks, but source mutation is currently disabled (read-only mode).'
@@ -504,19 +539,36 @@ export class RepositoryOrchestrator {
       workflowState.verificationStatus = verificationStatus;
       workflowState.reviewDecision = {
         approved: Boolean(review.approved && isVerified),
-        changeRequested: !Boolean(review.approved && isVerified) && !executionUnavailable,
-        disposition: Boolean(review.approved && isVerified)
-          ? 'approved'
-          : executionUnavailable || verificationStatus === 'unverified'
-          ? 'unverified'
-          : 'rejected',
+        changeRequested: !Boolean(review.approved && isVerified) && !executionUnavailable && verificationStatus === 'failed',
+        disposition: centralDecision.reviewerDisposition,
         verificationStatus,
+        verificationClassification: centralDecision.classification,
+        failedVerificationRequirements: centralDecision.failedRequirements,
         summary: review.summary,
         remainingIssues: review.concerns,
         recommendations: review.recommendations,
       };
       workflowState.originalSourceHash = effectiveSourceHash || hashWorkflowSource(issueDescription);
       workflowState.candidateSourceHash = effectiveCandidateHash || workflowState.originalSourceHash;
+      if (workflowState.testEvidence[0]) {
+        workflowState.testEvidence[0].workflowId = workflowState.workflowId;
+        workflowState.testEvidence[0].originalSourceHash = workflowState.originalSourceHash;
+        workflowState.testEvidence[0].candidateSourceHash = workflowState.candidateSourceHash;
+        workflowState.testEvidence[0].executionProvider = executionProvider;
+        workflowState.testEvidence[0].trustedExecutionProvider = trustedExecutionProvider;
+        workflowState.testEvidence[0].baselineReproduced = baselineReproduced;
+        workflowState.testEvidence[0].behavioralTestsPassed = Boolean(verification.attempted && verification.success);
+        workflowState.testEvidence[0].regressionTestsPassed = Boolean(
+          regression.attempted && regression.success && regression.verificationStatus === 'verified'
+        );
+        workflowState.testEvidence[0].totalTests = regression.totalTests;
+        workflowState.testEvidence[0].passedTests = regression.passedTests;
+        workflowState.testEvidence[0].failedTests = regression.failedTests;
+        workflowState.testEvidence[0].skippedTests = regression.skippedTests;
+        workflowState.testEvidence[0].baselineTestDefinitionHash = baselineDefHash;
+        workflowState.testEvidence[0].candidateTestDefinitionHash = candidateDefHash;
+        workflowState.testEvidence[0].testDefinitionsConsistent = testDefinitionsConsistent;
+      }
       workflowState.completedAt = new Date().toISOString();
       recordWorkflowLog('Manager', 'completed', 'repo_workflow_completed', completionSummary, 1);
 

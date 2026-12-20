@@ -1,5 +1,6 @@
 import { mcpServer } from '../../../mcp-server/server';
 import { RepositoryRecord } from '../../../server/database/db';
+import { computeSha256 } from '../analysis/candidatePatchEngine';
 
 export interface TestVerificationResult {
   attempted: boolean;
@@ -9,6 +10,9 @@ export interface TestVerificationResult {
   output: string;
   exitCode: number;
   summary: string;
+  executionProvider?: string;
+  trustedProvider?: boolean;
+  testDefinitionHash?: string;
 }
 
 export async function runTestEngineerAgent(
@@ -22,6 +26,8 @@ export async function runTestEngineerAgent(
     err.name = 'AbortError';
     throw err;
   }
+
+  const testDefinitionHash = computeSha256(JSON.stringify({ command: reproductionCommand }));
 
   const mcpRes = await mcpServer.executeTool({
     tool: 'run_tests',
@@ -46,6 +52,9 @@ export async function runTestEngineerAgent(
       output: data.stderr || data.reason || 'Host execution disabled in read-only mode.',
       exitCode: -1,
       summary: `Runtime verification of '${reproductionCommand}' skipped: host test execution is disabled by default.`,
+      executionProvider: data?.executionProvider || 'unavailable',
+      trustedProvider: false,
+      testDefinitionHash,
     };
   }
 
@@ -62,5 +71,8 @@ export async function runTestEngineerAgent(
     summary: success
       ? `Reproduction script '${reproductionCommand}' now passes successfully with exit code 0.`
       : `Reproduction script still returned non-zero exit code: ${output.slice(0, 150)}`,
+    executionProvider: data?.executionProvider,
+    trustedProvider: Boolean(data?.trustedProvider === true),
+    testDefinitionHash,
   };
 }

@@ -1,6 +1,7 @@
 import { mcpServer } from '../../../mcp-server/server';
 import { RepositoryRecord } from '../../../server/database/db';
 import { discoverRepositoryTests } from '../verification/testDiscovery';
+import { computeSha256 } from '../analysis/candidatePatchEngine';
 
 export interface RegressionCheckResult {
   attempted: boolean;
@@ -19,6 +20,9 @@ export interface RegressionCheckResult {
   suiteExecuted: string;
   regressionsDetected: number;
   verdict: string;
+  testDefinitionHash?: string;
+  executionProvider?: string;
+  trustedExecutionProvider?: boolean;
 }
 
 export function parseGenuineTestCounts(
@@ -72,7 +76,7 @@ export function parseGenuineTestCounts(
   const matchSkipped = combined.match(/\b(\d+)\s+(?:skipped|pending|xfailed)\b/i);
   const matchTotal = combined.match(/\b(\d+)\s+total\b/i);
 
-  if (!matchPassed && !matchFailed && !matchTotal) {
+  if (!matchPassed && !matchFailed && !matchTotal && !matchSkipped) {
     return {
       totalTests: null,
       passedTests: null,
@@ -81,12 +85,16 @@ export function parseGenuineTestCounts(
     };
   }
 
-  const passedTests = matchPassed ? parseInt(matchPassed[1], 10) : matchTotal ? Math.max(0, parseInt(matchTotal[1], 10) - (matchFailed ? parseInt(matchFailed[1], 10) : 0)) : 0;
   const failedTests = matchFailed ? parseInt(matchFailed[1], 10) : 0;
   const skippedTests = matchSkipped ? parseInt(matchSkipped[1], 10) : 0;
-  const totalTests = matchTotal
-    ? parseInt(matchTotal[1], 10)
-    : passedTests + failedTests + skippedTests;
+  const totalExplicit = matchTotal ? parseInt(matchTotal[1], 10) : null;
+  const passedTests = matchPassed
+    ? parseInt(matchPassed[1], 10)
+    : totalExplicit !== null
+    ? Math.max(0, totalExplicit - failedTests - skippedTests)
+    : 0;
+  const totalTests =
+    totalExplicit !== null ? totalExplicit : passedTests + failedTests + skippedTests;
 
   return {
     totalTests,
@@ -112,6 +120,15 @@ export async function runRegressionCheckerAgent(
 
   const discovery = discoverRepositoryTests(workspaceDir, suiteCommand);
   const cmd = discovery.recommendedCommand || suiteCommand || 'npm test';
+  const testDefinitionHash = computeSha256(
+    JSON.stringify({
+      command: cmd,
+      files: discovery.discoveredFiles.map((f) => ({
+        filePath: f.filePath,
+        framework: f.framework,
+      })),
+    })
+  );
 
   const mcpRes = await mcpServer.executeTool({
     tool: 'run_tests',
@@ -146,6 +163,9 @@ export async function runRegressionCheckerAgent(
       regressionsDetected: 0,
       success: false,
       verdict: `Regression suite '${cmd}' skipped because host test execution is disabled in default read-only mode.`,
+      testDefinitionHash,
+      executionProvider: data?.executionProvider || 'unavailable',
+      trustedExecutionProvider: false,
     };
   }
 
@@ -157,6 +177,8 @@ export async function runRegressionCheckerAgent(
   const timedOut = Boolean(data?.timedOut);
   const executionTime =
     typeof data?.executionTimeMs === 'number' ? data.executionTimeMs : 0;
+  const executionProvider: string | undefined = data?.executionProvider;
+  const trustedExecutionProvider = Boolean(data?.trustedProvider === true);
 
   const counts = parseGenuineTestCounts(rawStdout, rawStderr);
   const rawExecPassed = Boolean(
@@ -184,14 +206,25 @@ export async function runRegressionCheckerAgent(
     verificationStatus = 'unverified';
     success = false;
     verdict = `Test runner '${cmd}' exited 0, but actual test counts could not be determined from output — verification remains unverified.`;
-  } else if (counts.totalTests === 0) {
+  } else if (counts.totalTests === 0 || counts.passedTests <= 0) {
     verificationStatus = 'unverified';
     success = false;
-    verdict = `Test runner '${cmd}' collected 0 tests — 0 collected tests cannot verify the candidate patch.`;
+    verdict =
+      counts.skippedTests !== null && counts.skippedTests > 0
+        ? `Test runner '${cmd}' skipped ${counts.skippedTests} test(s) with ${counts.passedTests} passing — verification remains unverified.`
+        : `Test runner '${cmd}' collected ${counts.totalTests} test(s) — zero passing tests cannot verify the candidate patch.`;
+  } else if (counts.skippedTests !== null && counts.skippedTests > 0) {
+    verificationStatus = 'unverified';
+    success = false;
+    verdict = `Test runner '${cmd}' skipped ${counts.skippedTests} required test(s) — verification remains unverified until all required tests run.`;
+  } else if (!trustedExecutionProvider) {
+    verificationStatus = 'unverified';
+    success = false;
+    verdict = `Regression output did not come from a trusted execution provider (${executionProvider || 'unknown'}) — verification remains unverified.`;
   } else {
     verificationStatus = 'verified';
     success = true;
-    verdict = `0 regressions detected across ${counts.passedTests}/${counts.totalTests} verified tests.`;
+    verdict = `0 regressions detected across ${counts.passedTests}/${counts.totalTests} verified tests (0 skipped).`;
   }
 
   return {
@@ -210,5 +243,8 @@ export async function runRegressionCheckerAgent(
     suiteExecuted: cmd,
     regressionsDetected,
     verdict,
+    testDefinitionHash,
+    executionProvider,
+    trustedExecutionProvider,
   };
 }
