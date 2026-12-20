@@ -609,6 +609,11 @@ export async function runRepairRegressionUnitTests(): Promise<void> {
         failedTests: 0,
         skippedTests: 0,
         verificationStatus: 'verified' as const,
+        executionProvider: 'test_mock_adapter',
+        trustedExecutionProvider: true,
+        baselineTestDefinitionHash: 'a'.repeat(64),
+        candidateTestDefinitionHash: 'a'.repeat(64),
+        testDefinitionsConsistent: true,
         details: 'Verified cleanly',
       };
 
@@ -762,6 +767,38 @@ export async function runRepairRegressionUnitTests(): Promise<void> {
       assert.throws(() => WorkspaceManager.applyApprovedPatchToSource(testRepo.id, zeroCountPatch.id), (e: any) => e.code === 'MISSING_EXECUTION_EVIDENCE');
       assert.throws(() => WorkspaceManager.applyApprovedPatchToSource(testRepo.id, noBaselinePatch.id), (e: any) => e.code === 'BASELINE_NOT_REPRODUCED');
       assert.throws(() => WorkspaceManager.applyApprovedPatchToSource(testRepo.id, failedTestsPatch.id), (e: any) => e.code === 'FAILED_TESTS');
+      const skippedTestsPatch = globalDb.createPatch({
+        issueId: issue.id,
+        repositoryId: testRepo.id,
+        sourceSnapshotHash: sourceHash,
+        candidateSnapshotHash: candidateHash,
+        plan: { targetFiles: ['src/app.js'], summary: 'skipped-tests', operations: [] },
+        diff: '+fixed',
+        changedFiles: ['src/app.js'],
+        status: 'approved',
+        approvalStatus: 'approved',
+        verification: { ...baseVerification, totalTests: 3, passedTests: 1, skippedTests: 2, verificationStatus: 'unverified' },
+        review: { approved: true, summary: 'ok', riskLevel: 'low', concerns: [] },
+        attempts: 1,
+      });
+
+      const untrustedProviderPatch = globalDb.createPatch({
+        issueId: issue.id,
+        repositoryId: testRepo.id,
+        sourceSnapshotHash: sourceHash,
+        candidateSnapshotHash: candidateHash,
+        plan: { targetFiles: ['src/app.js'], summary: 'untrusted-provider', operations: [] },
+        diff: '+fixed',
+        changedFiles: ['src/app.js'],
+        status: 'approved',
+        approvalStatus: 'approved',
+        verification: { ...baseVerification, executionProvider: 'untrusted', trustedExecutionProvider: false },
+        review: { approved: true, summary: 'ok', riskLevel: 'low', concerns: [] },
+        attempts: 1,
+      });
+
+      assert.throws(() => WorkspaceManager.applyApprovedPatchToSource(testRepo.id, skippedTestsPatch.id), (e: any) => e.code === 'MISSING_EXECUTION_EVIDENCE');
+      assert.throws(() => WorkspaceManager.applyApprovedPatchToSource(testRepo.id, untrustedProviderPatch.id), (e: any) => e.code === 'MISSING_EXECUTION_EVIDENCE');
       assert.throws(() => WorkspaceManager.applyApprovedPatchToSource(testRepo.id, rejectedReviewPatch.id), (e: any) => e.code === 'REVIEW_REJECTED');
 
       // Also verify runRegressionCheckerAgent sets unverified & null/0 for non-countable or zero-test outputs

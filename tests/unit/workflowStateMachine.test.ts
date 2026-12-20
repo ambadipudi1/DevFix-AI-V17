@@ -81,18 +81,34 @@ export async function runWorkflowStateMachineTests(): Promise<void> {
         test: async (state, ctx) => {
           executionOrder.push(`Tester_${ctx.attempt}`);
           assert.strictEqual(state.candidateSourceHash, hashWorkflowSource(ctx.candidateCode));
+          const defHash = hashWorkflowSource('add-behavioral-suite-v1');
           if (ctx.candidateCode.includes('a + b')) {
             return {
               attempted: true,
               success: true,
               unavailable: false,
               status: 'passed',
-              verificationKind: 'smoke',
+              verificationKind: 'assertion',
               stdout: 'assert add(2, 3) == 5 OK',
               stderr: '',
               exitCode: 0,
               executionTime: 10,
               attempt: ctx.attempt,
+              workflowId: state.workflowId,
+              originalSourceHash: state.originalSourceHash,
+              candidateSourceHash: state.candidateSourceHash,
+              executionProvider: 'test_mock_adapter',
+              trustedExecutionProvider: true,
+              baselineReproduced: true,
+              behavioralTestsPassed: true,
+              regressionTestsPassed: true,
+              totalTests: 2,
+              passedTests: 2,
+              failedTests: 0,
+              skippedTests: 0,
+              baselineTestDefinitionHash: defHash,
+              candidateTestDefinitionHash: defHash,
+              testDefinitionsConsistent: true,
             };
           }
           return {
@@ -100,12 +116,17 @@ export async function runWorkflowStateMachineTests(): Promise<void> {
             success: false,
             unavailable: false,
             status: 'failed',
-            verificationKind: 'smoke',
+            verificationKind: 'assertion',
             stdout: '',
             stderr: 'AssertionError: expected 5, got 6',
             exitCode: 1,
             executionTime: 9,
             attempt: ctx.attempt,
+            workflowId: state.workflowId,
+            originalSourceHash: state.originalSourceHash,
+            candidateSourceHash: state.candidateSourceHash,
+            executionProvider: 'test_mock_adapter',
+            trustedExecutionProvider: true,
           };
         },
         review: async (state, ctx) => {
@@ -185,17 +206,35 @@ export async function runWorkflowStateMachineTests(): Promise<void> {
             explanation: `Attempt ${state.attemptCount}`,
           };
         },
-        test: async (_state, ctx) => ({
-          attempted: true,
-          success: true,
-          unavailable: false,
-          status: 'passed',
-          verificationKind: 'smoke',
-          stdout: 'ok',
-          stderr: '',
-          exitCode: 0,
-          attempt: ctx.attempt,
-        }),
+        test: async (state, ctx) => {
+          const defHash = hashWorkflowSource('x-assignment-suite-v1');
+          return {
+            attempted: true,
+            success: true,
+            unavailable: false,
+            status: 'passed',
+            verificationKind: 'assertion',
+            stdout: 'ok',
+            stderr: '',
+            exitCode: 0,
+            attempt: ctx.attempt,
+            workflowId: state.workflowId,
+            originalSourceHash: state.originalSourceHash,
+            candidateSourceHash: state.candidateSourceHash,
+            executionProvider: 'test_mock_adapter',
+            trustedExecutionProvider: true,
+            baselineReproduced: true,
+            behavioralTestsPassed: true,
+            regressionTestsPassed: true,
+            totalTests: 2,
+            passedTests: 2,
+            failedTests: 0,
+            skippedTests: 0,
+            baselineTestDefinitionHash: defHash,
+            candidateTestDefinitionHash: defHash,
+            testDefinitionsConsistent: true,
+          };
+        },
         review: async (_state, ctx) => {
           if (ctx.fix.correctedCode.includes('x = 1')) {
             return {
