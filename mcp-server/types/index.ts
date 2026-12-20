@@ -54,6 +54,8 @@ export interface RunCodeResult {
   timedOut?: boolean;
   unavailable?: boolean;
   reason?: string;
+  executionProvider?: string;
+  trustedProvider?: boolean;
 }
 
 // 2. read_project_file tool schemas
@@ -138,6 +140,8 @@ export interface RunTestsResult {
   timedOut?: boolean;
   unavailable?: boolean;
   reason?: string;
+  executionProvider?: string;
+  trustedProvider?: boolean;
 }
 
 // 7. apply_patch tool schemas (Phase 8)
