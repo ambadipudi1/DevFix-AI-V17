@@ -5,6 +5,7 @@ import { db, CheckpointRecord, PatchRecord, RepositoryRecord } from '../database
 import { RepositoryScanner } from '../repository/repositoryScanner';
 import { logger } from '../observability/logger';
 import { ExecutionPolicy } from '../security/executionPolicy';
+import { evaluateVerificationDecision } from '../../src/agents/verification/verificationPolicy';
 
 export interface PatchEligibilityResult {
   eligible: boolean;
@@ -59,7 +60,7 @@ export class WorkspaceManager {
     const reasons: string[] = [];
     let firstCode: string | undefined;
     const addReason = (code: string, message: string) => {
-      if (!firstCode) firstCode = code;
+      if (!firstCode || (code === 'SNAPSHOT_CONFLICT' && firstCode === 'SOURCE_MUTATION_DISABLED' && message.includes('changed'))) firstCode = code;
       reasons.push(message);
     };
 
@@ -135,16 +136,18 @@ export class WorkspaceManager {
       );
     }
 
-    // Condition 8: Actual non-zero test counts are available
+    // Condition 8: Actual non-zero passing test counts, 0 skipped, trusted provider & consistent definitions
     const total = patch.verification?.totalTests;
     const passed = patch.verification?.passedTests;
     const failed = patch.verification?.failedTests;
+    const skipped = patch.verification?.skippedTests;
     if (
       total === null ||
       total === undefined ||
       total <= 0 ||
       passed === null ||
       passed === undefined ||
+      passed <= 0 ||
       failed === null ||
       failed === undefined ||
       failed > 0
@@ -153,19 +156,85 @@ export class WorkspaceManager {
         total !== null && total !== undefined && failed !== null && failed !== undefined && failed > 0
           ? 'FAILED_TESTS'
           : 'MISSING_EXECUTION_EVIDENCE',
-        total === 0
-          ? 'Test runner collected 0 tests; 0 tests cannot establish verification.'
+        total === 0 || passed === 0
+          ? 'Test runner reported 0 passing tests; zero passing tests cannot establish verification.'
           : 'Genuine non-null passing test counts are unavailable.'
+      );
+    } else if (skipped === null || skipped === undefined || skipped > 0) {
+      addReason(
+        'MISSING_EXECUTION_EVIDENCE',
+        skipped !== null && skipped !== undefined && skipped > 0
+          ? `${skipped} required test(s) were skipped; verification requires all required tests to run.`
+          : 'Skipped test count was not reported.'
       );
     }
 
-    // Condition 9: Reviewer approved the candidate
+    if (
+      patch.verification?.trustedExecutionProvider !== true ||
+      !patch.verification?.executionProvider
+    ) {
+      addReason(
+        'MISSING_EXECUTION_EVIDENCE',
+        'Verification evidence lacks trusted execution provider provenance.'
+      );
+    }
+
+    if (
+      patch.verification?.testDefinitionsConsistent === false ||
+      !patch.verification?.baselineTestDefinitionHash ||
+      !patch.verification?.candidateTestDefinitionHash ||
+      patch.verification.baselineTestDefinitionHash !== patch.verification.candidateTestDefinitionHash
+    ) {
+      addReason(
+        'MISSING_EXECUTION_EVIDENCE',
+        'Test definition hashes between baseline reproduction and candidate verification are missing or inconsistent.'
+      );
+    }
+
+    // Condition 9: Reviewer approved the candidate & centralized decision verifies
     if (!patch.review?.approved) {
       addReason('REVIEW_REJECTED', 'Automated code reviewer did not approve the candidate patch.');
     }
 
+    const centralCheck = evaluateVerificationDecision({
+      noCandidate: !Array.isArray(patch.changedFiles) || patch.changedFiles.length === 0 || !patch.diff?.trim(),
+      hasValidNonEmptyCandidate:
+        Array.isArray(patch.changedFiles) && patch.changedFiles.length > 0 && Boolean(patch.diff?.trim()),
+      staticValidationPassed: true,
+      candidateModified: true,
+      originalSourceHash: patch.sourceSnapshotHash,
+      candidateSourceHash: patch.candidateSnapshotHash,
+      executionAttempted: Boolean(
+        patch.verification?.reproductionAttempted && patch.verification?.regressionAttempted
+      ),
+      executionUnavailable: Boolean(patch.verification?.unavailable),
+      executionProvider: patch.verification?.executionProvider,
+      trustedExecutionProvider: patch.verification?.trustedExecutionProvider,
+      baselineReproduced: Boolean(patch.verification?.baselineReproduced),
+      candidateRuntimeSuccess: Boolean(
+        patch.verification?.reproductionPassed && patch.verification?.existingTestsPassed
+      ),
+      verificationKind: patch.verification?.regressionAttempted ? 'assertion' : 'smoke',
+      behavioralTestsPassed: Boolean(patch.verification?.reproductionPassed),
+      regressionTestsPassed: Boolean(patch.verification?.existingTestsPassed),
+      totalTests: patch.verification?.totalTests ?? null,
+      passedTests: patch.verification?.passedTests ?? null,
+      failedTests: patch.verification?.failedTests ?? null,
+      skippedTests: patch.verification?.skippedTests ?? null,
+      regressionsDetected: patch.verification?.regressionsDetected ?? 0,
+      baselineTestDefinitionHash: patch.verification?.baselineTestDefinitionHash,
+      candidateTestDefinitionHash: patch.verification?.candidateTestDefinitionHash,
+      testDefinitionsConsistent: patch.verification?.testDefinitionsConsistent,
+      requireReviewerApproval: true,
+      reviewerApproved: Boolean(patch.review?.approved),
+      reviewerRejected: patch.review?.approved === false,
+    });
+    if (!centralCheck.eligibleForVerified && reasons.length === 0) {
+      addReason('MISSING_EXECUTION_EVIDENCE', centralCheck.reason);
+    }
+
     return {
-      eligible: reasons.length === 0,
+      eligible: reasons.length === 0 && centralCheck.eligibleForVerified,
       reasons,
       code: firstCode,
     };
@@ -326,13 +395,52 @@ export class WorkspaceManager {
       patch.verification?.totalTests <= 0 ||
       patch.verification?.passedTests === null ||
       patch.verification?.passedTests === undefined ||
+      patch.verification?.passedTests <= 0 ||
       patch.verification?.failedTests === null ||
       patch.verification?.failedTests === undefined
     ) {
       const err: any = new Error(
-        patch.verification?.totalTests === 0
-          ? 'Cannot approve patch: test suite collected 0 tests.'
+        patch.verification?.totalTests === 0 || patch.verification?.passedTests === 0
+          ? 'Cannot approve patch: test suite reported 0 passing tests.'
           : 'Cannot approve patch: genuine test execution counts are unavailable.'
+      );
+      err.code = 'MISSING_EXECUTION_EVIDENCE';
+      throw err;
+    }
+
+    if (
+      patch.verification?.skippedTests === null ||
+      patch.verification?.skippedTests === undefined ||
+      patch.verification?.skippedTests > 0
+    ) {
+      const err: any = new Error(
+        typeof patch.verification?.skippedTests === 'number' && patch.verification.skippedTests > 0
+          ? `Cannot approve patch: ${patch.verification.skippedTests} required test(s) were skipped.`
+          : 'Cannot approve patch: skipped test count was not reported.'
+      );
+      err.code = 'MISSING_EXECUTION_EVIDENCE';
+      throw err;
+    }
+
+    if (
+      patch.verification?.trustedExecutionProvider !== true ||
+      !patch.verification?.executionProvider
+    ) {
+      const err: any = new Error(
+        'Cannot approve patch: verification evidence lacks trusted execution provider provenance.'
+      );
+      err.code = 'MISSING_EXECUTION_EVIDENCE';
+      throw err;
+    }
+
+    if (
+      patch.verification?.testDefinitionsConsistent === false ||
+      !patch.verification?.baselineTestDefinitionHash ||
+      !patch.verification?.candidateTestDefinitionHash ||
+      patch.verification.baselineTestDefinitionHash !== patch.verification.candidateTestDefinitionHash
+    ) {
+      const err: any = new Error(
+        'Cannot approve patch: baseline and candidate test definitions are missing or inconsistent.'
       );
       err.code = 'MISSING_EXECUTION_EVIDENCE';
       throw err;
@@ -343,6 +451,40 @@ export class WorkspaceManager {
         'Cannot approve patch: automated code reviewer rejected or did not approve the candidate patch.'
       );
       err.code = 'REVIEW_REJECTED';
+      throw err;
+    }
+
+    const strictDecision = evaluateVerificationDecision({
+      noCandidate: false,
+      hasValidNonEmptyCandidate: true,
+      staticValidationPassed: true,
+      candidateModified: true,
+      originalSourceHash: patch.sourceSnapshotHash,
+      candidateSourceHash: patch.candidateSnapshotHash,
+      executionAttempted: true,
+      executionUnavailable: false,
+      executionProvider: patch.verification?.executionProvider,
+      trustedExecutionProvider: patch.verification?.trustedExecutionProvider,
+      baselineReproduced: true,
+      candidateRuntimeSuccess: true,
+      verificationKind: 'assertion',
+      behavioralTestsPassed: true,
+      regressionTestsPassed: true,
+      totalTests: patch.verification?.totalTests,
+      passedTests: patch.verification?.passedTests,
+      failedTests: patch.verification?.failedTests,
+      skippedTests: patch.verification?.skippedTests,
+      regressionsDetected: patch.verification?.regressionsDetected ?? 0,
+      baselineTestDefinitionHash: patch.verification?.baselineTestDefinitionHash,
+      candidateTestDefinitionHash: patch.verification?.candidateTestDefinitionHash,
+      testDefinitionsConsistent: patch.verification?.testDefinitionsConsistent,
+      requireReviewerApproval: true,
+      reviewerApproved: true,
+      reviewerRejected: false,
+    });
+    if (!strictDecision.eligibleForVerified) {
+      const err: any = new Error(`Cannot approve patch: ${strictDecision.reason}`);
+      err.code = 'MISSING_EXECUTION_EVIDENCE';
       throw err;
     }
 
