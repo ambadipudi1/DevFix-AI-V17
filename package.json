@@ -13,9 +13,11 @@
     "clean": "rm -rf dist server.js",
     "lint": "tsc --noEmit",
     "typecheck": "tsc --noEmit",
-    "test": "node --import tsx tests/runTests.ts",
-    "test:unit": "node --import tsx tests/runUnitTests.ts",
-    "test:integration": "node --import tsx tests/runIntegrationTests.ts"
+    "test": "node --import ./tests/testMode.mjs --import tsx tests/runTests.ts",
+    "test:unit": "node --import ./tests/testMode.mjs --import tsx tests/runUnitTests.ts",
+    "test:integration": "node --import ./tests/testMode.mjs --import tsx tests/runIntegrationTests.ts",
+    "local": "node scripts/start-local.mjs",
+    "test:isolation": "node --import tsx scripts/check-isolation.mjs"
   },
   "engines": {
     "node": "^20.19.0 || >=22.12.0",

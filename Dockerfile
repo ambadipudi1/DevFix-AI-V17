@@ -60,6 +60,7 @@ RUN npm ci --omit=dev --ignore-scripts && npm cache clean --force
 COPY --chown=devfixuser:devfixgroup --from=builder /app/dist ./dist
 COPY --chown=devfixuser:devfixgroup transformer-lab ./transformer-lab
 COPY --chown=devfixuser:devfixgroup docs ./docs
+COPY --chown=devfixuser:devfixgroup data/demo-repos ./data/demo-repos
 
 # 7. Directory Setup: Ensure data and scratchpads exist cleanly without baked runtime state
 RUN mkdir -p /app/data /tmp/devfix_sandboxes && \

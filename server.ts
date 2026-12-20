@@ -232,7 +232,7 @@ function resolveSessionVerificationStatus(originalCode: string, result: any): {
   verificationPassed: boolean;
 } {
   const verificationPassed = Boolean(
-    result?.review?.approved && result?.execution?.attempted && result?.execution?.success
+    result?.verificationStatus === 'verified' && result?.review?.approved && result?.execution?.attempted && result?.execution?.success
   );
   const corrected = typeof result?.correctedCode === 'string' ? result.correctedCode : originalCode;
   const hasCandidate = corrected.trim() !== originalCode.trim();
@@ -250,7 +250,7 @@ function resolveSessionVerificationStatus(originalCode: string, result: any): {
     return { status: 'no_candidate', verificationPassed: false };
   }
   return {
-    status: (result?.verificationStatus as VerificationStatus) || 'unverified',
+    status: result?.verificationStatus === 'verified' ? 'unverified' : (result?.verificationStatus as VerificationStatus) || 'unverified',
     verificationPassed: false,
   };
 }
@@ -445,7 +445,7 @@ app.post(
       return `Offline static explanation for "${question.trim().slice(0, 120)}": ${issueLine} ${changeLine} ${execStatus}`;
     };
 
-    if (!config.hasGeminiKey) {
+    if (!config.hasGeminiKey || req.body.externalAiConsent !== true) {
       return res.json({ reply: buildOfflineExplanation() });
     }
 
@@ -727,13 +727,14 @@ export async function startServer() {
     }
   }
 
-  serverInstance = app.listen(PORT, '0.0.0.0', () => {
+  const bindHost = process.env.DEVFIX_LOCAL_ONLY === 'true' ? '127.0.0.1' : '0.0.0.0';
+  serverInstance = app.listen(PORT, bindHost, () => {
     logger.info('server_started', 'sys_init', {
       port: PORT,
       mode: config.nodeEnv,
       safeConfig: getSafeConfigSummary(),
     });
-    console.log(`[DevFix AI Server] Running on http://0.0.0.0:${PORT} (${config.nodeEnv})`);
+    console.log(`[DevFix AI Server] Running on http://${bindHost}:${PORT} (${config.nodeEnv})`);
   });
 }
 
