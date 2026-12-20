@@ -11,6 +11,8 @@ export interface MockCodeExecutionResult {
   unavailable?: boolean;
   error?: string;
   reason?: string;
+  executionProvider?: string;
+  trustedProvider?: boolean;
 }
 
 export interface MockTestRunResult {
@@ -24,6 +26,8 @@ export interface MockTestRunResult {
   timedOut?: boolean;
   unavailable?: boolean;
   reason?: string;
+  executionProvider?: string;
+  trustedProvider?: boolean;
 }
 
 export type MockCodeExecutionAdapter = (
@@ -49,7 +53,7 @@ class ExecutionPolicyManager {
     if (this.hostExecutionOverride !== null) {
       return this.hostExecutionOverride;
     }
-    return config.allowUnsafeHostExecution;
+    return false; // No submitted program may run directly on the host.
   }
 
   public isSourceMutationEnabled(): boolean {
@@ -72,7 +76,7 @@ class ExecutionPolicyManager {
   }
 
   public getMockCodeExecutionAdapter(): MockCodeExecutionAdapter | null {
-    return this.mockCodeExecutionAdapter;
+    return process.env.NODE_ENV==='test'?this.mockCodeExecutionAdapter:null;
   }
 
   public setMockTestRunnerAdapter(adapter: MockTestRunnerAdapter | null): void {
@@ -80,7 +84,7 @@ class ExecutionPolicyManager {
   }
 
   public getMockTestRunnerAdapter(): MockTestRunnerAdapter | null {
-    return this.mockTestRunnerAdapter;
+    return process.env.NODE_ENV==='test'?this.mockTestRunnerAdapter:null;
   }
 
   public resetTestOverrides(): void {
