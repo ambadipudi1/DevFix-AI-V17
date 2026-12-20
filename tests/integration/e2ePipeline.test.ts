@@ -74,9 +74,9 @@ export async function runE2ePipelineTests() {
     assert.strictEqual(execution.success, true, 'Corrected code must pass under mock adapter');
     assert.strictEqual(execution.data?.stdout.includes('10\n20\n30'), true, 'Stdout must print 10, 20, 30');
 
-    // Step 3: Reviewer approval derived from evidence gate
+    // Step 3a: Smoke-only execution MUST NOT approve or verify (Phase C3.1 C3-001)
     tracer.stepStart(requestId, 'Reviewer', 'Reviewer Agent');
-    const review = evaluateCandidateReview(
+    const smokeReview = evaluateCandidateReview(
       testCode,
       analysisResult,
       { correctedCode: analysis.correctedCode, changes: analysis.changes, explanation: 'Static fix' },
@@ -89,12 +89,54 @@ export async function runE2ePipelineTests() {
         stderr: '',
         exitCode: 0,
         attempt: 1,
+        executionProvider: execution.data?.executionProvider || 'test_mock_adapter',
+        trustedExecutionProvider: Boolean(execution.data?.trustedProvider),
       }
+    );
+    assert.strictEqual(smokeReview.approved, false, 'Smoke execution alone must never approve candidate');
+    assert.strictEqual(smokeReview.disposition, 'insufficient_evidence');
+    assert.strictEqual(smokeReview.verificationStatus, 'unverified');
+
+    // Step 3b: Complete behavioral + regression + baseline + hash-bound evidence approves & verifies
+    const { computeSha256 } = await import('../../src/agents/analysis/candidatePatchEngine');
+    const defHash = computeSha256('e2e-boundary-assertion-v1');
+    const verifiedReview = evaluateCandidateReview(
+      testCode,
+      analysisResult,
+      { correctedCode: analysis.correctedCode, changes: analysis.changes, explanation: 'Static fix' },
+      {
+        attempted: true,
+        success: true,
+        status: 'passed',
+        verificationKind: 'assertion',
+        stdout: execution.data?.stdout || '',
+        stderr: '',
+        exitCode: 0,
+        attempt: 1,
+        workflowId: requestId,
+        originalSourceHash: computeSha256(testCode),
+        candidateSourceHash: computeSha256(analysis.correctedCode),
+        executionProvider: 'test_mock_adapter',
+        trustedExecutionProvider: true,
+        baselineReproduced: true,
+        behavioralTestsPassed: true,
+        regressionTestsPassed: true,
+        totalTests: 2,
+        passedTests: 2,
+        failedTests: 0,
+        skippedTests: 0,
+        baselineTestDefinitionHash: defHash,
+        candidateTestDefinitionHash: defHash,
+        testDefinitionsConsistent: true,
+      },
+      'Python',
+      { expectedWorkflowId: requestId }
     );
     tracer.stepEnd(requestId, 'Reviewer', 'success');
 
-    assert.strictEqual(review.approved, true, 'Reviewer must approve verified smoke execution');
-    assert.strictEqual(review.disposition, 'approved');
+    assert.strictEqual(verifiedReview.approved, true, 'Reviewer must approve complete behavioral+regression evidence');
+    assert.strictEqual(verifiedReview.disposition, 'approved');
+    assert.strictEqual(verifiedReview.verificationStatus, 'verified');
 
     tracer.finishTrace(requestId, 'success');
   } finally {
