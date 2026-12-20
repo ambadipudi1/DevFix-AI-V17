@@ -19,15 +19,21 @@ export class RepositoryImporter {
   public static async importFromZip(
     zipBuffer: Buffer,
     repoName: string = 'imported-repo',
-    userId?: string
+    userId?: string,
+    origin?: import('./githubProject').Origin,
   ): Promise<RepositoryRecord> {
-    if (!Buffer.isBuffer(zipBuffer) || zipBuffer.length < 4 || zipBuffer[0] !== 0x50 || zipBuffer[1] !== 0x4b) {
+    if (
+      !Buffer.isBuffer(zipBuffer) ||
+      zipBuffer.length < 4 ||
+      zipBuffer[0] !== 0x50 ||
+      zipBuffer[1] !== 0x4b
+    ) {
       throw new Error('Invalid or empty ZIP archive.');
     }
 
     if (zipBuffer.length > config.maxRepoImportBytes) {
       throw new Error(
-        `ZIP file exceeds size limit of ${Math.round(config.maxRepoImportBytes / (1024 * 1024))}MB`
+        `ZIP file exceeds size limit of ${Math.round(config.maxRepoImportBytes / (1024 * 1024))}MB`,
       );
     }
 
@@ -48,7 +54,9 @@ export class RepositoryImporter {
       }
 
       if (zipEntries.length > this.MAX_FILES) {
-        throw new Error(`ZIP contains ${zipEntries.length} entries, exceeding limit of ${this.MAX_FILES}`);
+        throw new Error(
+          `ZIP contains ${zipEntries.length} entries, exceeding limit of ${this.MAX_FILES}`,
+        );
       }
 
       const resolvedSource = path.resolve(sourceDir);
@@ -80,7 +88,14 @@ export class RepositoryImporter {
           throw new Error(`Security Violation: Invalid relative path '${entryName}'`);
         }
 
-        const duplicateKey = normalizedEntry.toLowerCase();
+        const parts = normalizedEntry.split('/');
+        if (
+          parts.length > 32 ||
+          normalizedEntry.length > 480 ||
+          parts.some((p) => !p || p === '.' || /[. ]$|[\x00-\x1f:]/.test(p))
+        )
+          throw Error('Invalid ZIP path or depth.');
+        const duplicateKey = normalizedEntry.normalize('NFC').toLowerCase();
         if (seenEntries.has(duplicateKey)) {
           throw new Error(`Security Violation: Duplicate ZIP entry rejected ('${entryName}')`);
         }
@@ -96,7 +111,14 @@ export class RepositoryImporter {
         const segments = normalizedEntry.split('/');
         const baseName = path.basename(normalizedEntry);
         if (
-          segments.includes('.git') ||
+          parts.some((p) =>
+            /^(?:\.git|node_modules|__pycache__|\.venv|venv|dist|build|coverage|\.pytest_cache|\.cache|checkpoints)$/i.test(
+              p,
+            ),
+          ) ||
+          /^(?:\.env|id_(rsa|ed25519|ecdsa|dsa)|\.npmrc|\.netrc|credentials\.|secrets?\.)|\.(?:pem|key|p12|pfx|secret|ckpt|pt|safetensors)$/i.test(
+            baseName,
+          ) ||
           segments.includes('node_modules') ||
           baseName.startsWith('.env') ||
           baseName === 'id_rsa' ||
@@ -108,23 +130,36 @@ export class RepositoryImporter {
 
         const headerSize = Number(entry.header?.size || 0);
         if (headerSize > this.MAX_ENTRY_BYTES) {
-          throw new Error(`Entry '${entryName}' exceeds per-file size limit of ${this.MAX_ENTRY_BYTES / (1024 * 1024)}MB`);
+          throw new Error(
+            `Entry '${entryName}' exceeds per-file size limit of ${this.MAX_ENTRY_BYTES / (1024 * 1024)}MB`,
+          );
         }
 
+        if (
+          totalExpandedBytes + headerSize > this.MAX_EXPANDED_BYTES ||
+          headerSize > this.MAX_COMPRESSION_RATIO * Math.max(1, entry.header.compressedSize)
+        )
+          throw Error('ZIP compression ratio or size limit exceeded.');
         const data = entry.getData();
         if (data.length > this.MAX_ENTRY_BYTES) {
-          throw new Error(`Entry '${entryName}' decompressed size exceeds ${this.MAX_ENTRY_BYTES / (1024 * 1024)}MB`);
+          throw new Error(
+            `Entry '${entryName}' decompressed size exceeds ${this.MAX_ENTRY_BYTES / (1024 * 1024)}MB`,
+          );
         }
 
         const compressedSize = Number(entry.header?.compressedSize || 0);
-        if (data.length > 64 * 1024 && compressedSize > 0 && data.length / compressedSize > this.MAX_COMPRESSION_RATIO) {
+        if (
+          data.length > 64 * 1024 &&
+          compressedSize > 0 &&
+          data.length / compressedSize > this.MAX_COMPRESSION_RATIO
+        ) {
           throw new Error(`Security Violation: Suspicious compression ratio in '${entryName}'`);
         }
 
         totalExpandedBytes += data.length;
         if (totalExpandedBytes > this.MAX_EXPANDED_BYTES) {
           throw new Error(
-            `Expanded repository size exceeds limit of ${this.MAX_EXPANDED_BYTES / (1024 * 1024)}MB`
+            `Expanded repository size exceeds limit of ${this.MAX_EXPANDED_BYTES / (1024 * 1024)}MB`,
           );
         }
 
@@ -135,7 +170,9 @@ export class RepositoryImporter {
         const realSource = fs.realpathSync(resolvedSource);
         const realTargetDir = fs.realpathSync(targetDir);
         if (realTargetDir !== realSource && !realTargetDir.startsWith(realSource + path.sep)) {
-          throw new Error(`Security Violation: Resolved extraction directory escapes workspace boundary.`);
+          throw new Error(
+            `Security Violation: Resolved extraction directory escapes workspace boundary.`,
+          );
         }
 
         fs.writeFileSync(targetFilePath, data, { mode: 0o644 });
@@ -156,6 +193,7 @@ export class RepositoryImporter {
       const record = db.saveRepository({
         userId,
         name: sanitizedName,
+        origin,
         originalPath: sourceDir,
         workspacePath: workspaceDir,
         languages: metadata.languages,
@@ -192,7 +230,7 @@ export class RepositoryImporter {
   public static async importFromLocalFolder(
     localFolderPath: string,
     repoName: string,
-    userId?: string
+    userId?: string,
   ): Promise<RepositoryRecord> {
     const resolvedSource = path.resolve(localFolderPath);
     if (!fs.existsSync(resolvedSource)) {
