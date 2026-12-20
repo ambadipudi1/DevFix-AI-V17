@@ -1668,7 +1668,9 @@ export function analyzePythonWithAst(
 
               let expectedOp: string | null = null;
               let expectedWord = '';
-              if (wantsAdd && op !== '+') {
+              if ([wantsAdd,wantsSub,wantsMul,wantsDiv].filter(Boolean).length > 1) {
+                // Multiple incompatible operations require more context.
+              } else if (wantsAdd && op !== '+') {
                 expectedOp = '+';
                 expectedWord = 'addition (+)';
               } else if (wantsSub && op !== '-') {
